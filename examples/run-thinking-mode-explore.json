@@ -1,0 +1,16 @@
+{
+  "jsonrpc": "2.0",
+  "id": 102,
+  "method": "tools/call",
+  "params": {
+    "name": "run_thinking_mode",
+    "arguments": {
+      "mode": "Explore",
+      "intent": "Generate multiple implementation approaches, score tradeoffs, prune weak branches, and identify evidence gaps.",
+      "profile": "deep",
+      "expand_count": 4,
+      "beam_width": 2,
+      "constraints": "must be auditable; must avoid unsupported claims"
+    }
+  }
+}

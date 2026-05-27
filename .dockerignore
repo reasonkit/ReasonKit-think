@@ -1,0 +1,7 @@
+target/
+.git/
+.github/
+scripts/__pycache__/
+*.log
+state.json
+state.json.tmp

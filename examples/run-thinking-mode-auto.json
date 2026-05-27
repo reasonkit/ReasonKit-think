@@ -1,0 +1,17 @@
+{
+  "jsonrpc": "2.0",
+  "id": 101,
+  "method": "tools/call",
+  "params": {
+    "name": "run_thinking_mode",
+    "arguments": {
+      "mode": "Auto",
+      "intent": "Compare the viable implementation paths, verify risky claims, and return an auditable route decision.",
+      "profile": "balanced",
+      "constraints": [
+        "Prefer the simplest safe path",
+        "Mark missing evidence as DATA_DEFICIT"
+      ]
+    }
+  }
+}

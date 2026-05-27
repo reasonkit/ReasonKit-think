@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+.env
+.env.*
+/target_check/
+/local-target/

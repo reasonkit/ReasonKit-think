@@ -1,0 +1,17 @@
+{
+  "jsonrpc": "2.0",
+  "id": 103,
+  "method": "tools/call",
+  "params": {
+    "name": "run_thinking_mode",
+    "arguments": {
+      "mode": "Sketch",
+      "intent": "Create an outline-first multi-lens architecture specification, elaborate each lens, and checkpoint the result.",
+      "profile": "deep",
+      "constraints": "[\"maintain cryptographic invariants\", \"surface deterministic fallback mechanics\", \"return governance route\"]",
+      "expand_count": "4",
+      "beam_width": "2",
+      "force": "true"
+    }
+  }
+}

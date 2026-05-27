@@ -1,0 +1,56 @@
+{
+  "description": "Example sequence after the AI client has already listed and read feature files with host filesystem tools.",
+  "source_packet": {
+    "features": [
+      {
+        "path": "features/todo/T2-2D-reflexion-self-refine.md",
+        "title": "T2-2D: Reflexion / Self-Refine Loop",
+        "priority": "P1",
+        "effort": "Low-Medium (1-2 days)",
+        "depends_on": [
+          "T1-1A",
+          "T1-1B"
+        ],
+        "evidence_excerpt": "Direct excerpt supplied by the AI client after reading the file."
+      }
+    ]
+  },
+  "calls": [
+    {
+      "jsonrpc": "2.0",
+      "id": 201,
+      "method": "tools/call",
+      "params": {
+        "name": "run_thinking_mode",
+        "arguments": {
+          "mode": "Auto",
+          "profile": "paranoid",
+          "intent": "Triage the supplied feature source_packet for feasibility and impact. Use only supplied excerpts as evidence and mark missing data as DATA_DEFICIT.",
+          "constraints": [
+            "Do not invent feature details",
+            "Use source_packet excerpts only",
+            "Return evidence gaps and route decision"
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 202,
+      "method": "tools/call",
+      "params": {
+        "name": "run_thinking_mode",
+        "arguments": {
+          "mode": "Map",
+          "profile": "deep",
+          "intent": "Map the supplied feature source_packet by dependency readiness, implementation risk, feasibility, impact, conflicts, and final recommendation.",
+          "constraints": [
+            "Feasibility and impact must be grounded in source_packet excerpts",
+            "Prefer high impact only when effort and dependencies are realistic",
+            "Return winner, runner-up, rejected alternatives, and evidence gaps"
+          ]
+        }
+      }
+    }
+  ]
+}
