@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".brand/assets/ReasonKit-think_logo_banner.png" alt="ReasonKit-think — Advanced Reasoning MCP for AI Coding Agents" width="100%"/>
+</p>
+
 # 🧠 ReasonKit Think MCP
 
 <p align="center">
@@ -269,6 +273,10 @@ Want to test the full power of ReasonKit Think? Copy and paste this to your agen
 > 5. Export a traceable reasoning audit showing why this plan is trustworthy."*
 
 ---
+
+<p align="center">
+  <img src=".brand/assets/Powered_by_ReasonKit_logo_banner.png" alt="Powered by ReasonKit" width="100%"/>
+</p>
 
 **License:** Apache-2.0
 *Designed, Not Dreamed. Turn Prompts into Protocols.*
