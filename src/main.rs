@@ -1051,7 +1051,21 @@ impl ThinkServer {
                 let routing_intent = mode_hint
                     .map(|mode| format!("{} mode: {}", thinking_mode_id(mode), input.intent))
                     .unwrap_or_else(|| input.intent.clone());
-                let routed = route_intent(&routing_intent, &store.aliases);
+                let mut routed = route_intent(&routing_intent, &store.aliases);
+                if let Some(hint) = mode_hint {
+                    let mode_id = thinking_mode_id(hint);
+                    routed.user_mode = hint;
+                    if !routed.inferred_modes.iter().any(|m| m == mode_id) {
+                        routed.inferred_modes.push(mode_id.to_string());
+                    }
+                    let contract = thinking_mode_contract(hint, &store.aliases);
+                    routed.internal_method = contract.internal_method.clone();
+                    routed.mode_rationale = format!(
+                        "Explicit mode parameter `{mode_id}` overrides heuristic router selection."
+                    );
+                    routed.estimated_cost = contract.estimated_cost;
+                    routed.mode_contract = contract;
+                }
                 let quick_session = input
                     .quick_session_id
                     .unwrap_or_else(|| "autopilot-quick".to_string());
