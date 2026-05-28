@@ -20,6 +20,14 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+mod agent_protocol;
+use agent_protocol::{
+    ActionStatus, FailureModeRecord, GraphAuthorshipStats, NextAction, NodeView, PipelineContext,
+    PipelineStageArtifact, ThoughtNodeType, build_expansion_contract, compute_next_action,
+    detect_failure_patterns, graph_authorship_stats, hypothesis_template, is_agent_authored,
+    is_scaffold_node, mcts_recommend_path, merge_failure_memory, run_pipeline_stage,
+};
+
 use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::{KeyValue, global};
 
@@ -65,6 +73,10 @@ impl BackendMode {
 struct AppState {
     thoughts: ThinkingStore,
     deliberations: DeliberationStore,
+    #[serde(default)]
+    failure_memory: HashMap<String, FailureModeRecord>,
+    #[serde(default)]
+    session_pattern_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +294,8 @@ impl Observability {
 struct ThinkServer {
     thoughts: Arc<Mutex<ThinkingStore>>,
     deliberations: Arc<Mutex<DeliberationStore>>,
+    failure_memory: Arc<Mutex<HashMap<String, FailureModeRecord>>>,
+    session_pattern_notes: Arc<Mutex<Vec<String>>>,
     hot_memory: Arc<reasonkit_mem::storage::hot::HotMemory>,
     #[allow(dead_code)]
     backend_mode: BackendMode,
@@ -315,9 +329,21 @@ impl ThinkServer {
         } else {
             return Err("deliberation store lock unavailable during persistence".to_string());
         };
+        let failure_memory = if let Ok(guard) = self.failure_memory.lock() {
+            guard.clone()
+        } else {
+            return Err("failure memory lock unavailable during persistence".to_string());
+        };
+        let session_pattern_notes = if let Ok(guard) = self.session_pattern_notes.lock() {
+            guard.clone()
+        } else {
+            return Err("session pattern notes lock unavailable during persistence".to_string());
+        };
         let state = AppState {
             thoughts,
             deliberations,
+            failure_memory,
+            session_pattern_notes,
         };
         let path = Self::state_path()?;
         let tmp_path = path.with_extension("json.tmp");
@@ -488,6 +514,8 @@ impl ThinkServer {
         let path = Self::state_path().ok();
         let mut thoughts_init = ThinkingStore::new(max_history_size);
         let mut deliberations_init = DeliberationStore::new(max_history_size);
+        let mut failure_memory_init: HashMap<String, FailureModeRecord> = HashMap::new();
+        let mut session_pattern_notes_init: Vec<String> = Vec::new();
 
         if let Some(path) = path
             && let Ok(content) = std::fs::read_to_string(&path)
@@ -495,6 +523,8 @@ impl ThinkServer {
         {
             thoughts_init = state.thoughts;
             deliberations_init = state.deliberations;
+            failure_memory_init = state.failure_memory;
+            session_pattern_notes_init = state.session_pattern_notes;
 
             // Enforce max_history_size just in case it changed via env.
             thoughts_init.max_history_size = max_history_size;
@@ -502,7 +532,11 @@ impl ThinkServer {
         }
 
         let backend_mode = BackendMode::from_env();
-        tracing::info!(?backend_mode, "backend mode");
+        tracing::info!(
+            ?backend_mode,
+            semantic_engine = "host_agent",
+            "ReasonKit-think protocol mode (no server-side LLM reasoning)"
+        );
 
         let hot_memory = Arc::new(reasonkit_mem::storage::hot::HotMemory::new(
             reasonkit_mem::storage::hot::HotMemoryConfig::default(),
@@ -511,6 +545,8 @@ impl ThinkServer {
         Self {
             thoughts: Arc::new(Mutex::new(thoughts_init)),
             deliberations: Arc::new(Mutex::new(deliberations_init)),
+            failure_memory: Arc::new(Mutex::new(failure_memory_init)),
+            session_pattern_notes: Arc::new(Mutex::new(session_pattern_notes_init)),
             hot_memory,
             backend_mode,
             prompt_router: Self::prompt_router(),
@@ -802,6 +838,43 @@ impl ThinkServer {
             route_decision: consensus.route_decision,
         });
 
+        let session_snapshot = store
+            .deliberations
+            .get(&deliberation_id)
+            .ok_or_else(|| "deliberation missing after workflow".to_string())?;
+        let graph_authorship = session_authorship(session_snapshot);
+        let unresolved_critical = session_snapshot
+            .verification_matrix
+            .iter()
+            .filter(|e| {
+                e.critical
+                    && matches!(
+                        e.status,
+                        VerificationStatus::SourceConflict | VerificationStatus::DataDeficit
+                    )
+            })
+            .count();
+        let blockers = blocking_assumption_ids(session_snapshot);
+        let last_tool = executed_tools.last().map(|s| s.as_str());
+        let next_action = compute_next_action(
+            &graph_authorship,
+            &session_snapshot.frontier,
+            unresolved_critical,
+            &blockers,
+            last_tool,
+        );
+        let quality = quick_quality_score(session_snapshot);
+        let mode_label = thinking_mode_id(executed_mode);
+        let detected_failures =
+            detect_failure_patterns(mode_label, &graph_authorship, quality, unresolved_critical);
+        let failure_pattern_warnings: Vec<String> = detected_failures
+            .iter()
+            .map(|r| format!("{}: {}", r.pattern_id, r.intervention))
+            .collect();
+        if let Ok(mut mem) = self.failure_memory.lock() {
+            merge_failure_memory(&mut mem, detected_failures);
+        }
+
         Ok(RunThinkingModeResult {
             intent: input.intent,
             user_mode: selection.user_mode,
@@ -826,11 +899,16 @@ impl ThinkServer {
             map: map_result,
             sketch: sketch_result,
             test: test_result,
+            next_action,
+            graph_authorship,
+            semantic_engine: "host_agent".to_string(),
+            failure_pattern_warnings,
             notes: vec![
-                "run_thinking_mode executes deterministic ReasonKit workflow steps and labels heuristic analysis explicitly."
+                "run_thinking_mode orchestrates protocol steps; the host agent authors semantic content via add_thought_node."
                     .to_string(),
                 "Provide caller-supplied evidence in claims for stronger Test/verification outcomes."
                     .to_string(),
+                "Scaffold nodes from expand_thoughts are prompts, not final reasoning.".to_string(),
             ],
             analysis: heuristic_metadata("run_thinking_mode_heuristic", vec![deliberation_id]),
         })
@@ -1512,6 +1590,123 @@ exactly what weights are active after normalization."
     }
 
     #[tool(
+        description = "Record a ReAct action node (planned tool invocation) in the deliberation graph. Pair with record_reasoning_observation after the host agent executes the tool."
+    )]
+    fn record_reasoning_action(
+        &self,
+        Parameters(input): Parameters<RecordReasoningActionInput>,
+    ) -> CallToolResult {
+        let started = std::time::Instant::now();
+        let result = {
+            let mut store = lock_or_return!(self.deliberations, "deliberation");
+            store.record_reasoning_action(input)
+        };
+        self.obs
+            .record_tool_latency("record_reasoning_action", started.elapsed());
+        match result {
+            Ok(out) => self.persisted_success(&out),
+            Err(err) => json_tool_error(&ErrorEnvelope::from_store_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Record a ReAct observation node linked to a prior action node. Use after executing the action with host tools."
+    )]
+    fn record_reasoning_observation(
+        &self,
+        Parameters(input): Parameters<RecordReasoningObservationInput>,
+    ) -> CallToolResult {
+        let started = std::time::Instant::now();
+        let result = {
+            let mut store = lock_or_return!(self.deliberations, "deliberation");
+            store.record_reasoning_observation(input)
+        };
+        self.obs
+            .record_tool_latency("record_reasoning_observation", started.elapsed());
+        match result {
+            Ok(out) => self.persisted_success(&out),
+            Err(err) => json_tool_error(&ErrorEnvelope::from_store_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Structural MCTS path recommendation over existing scored nodes (no LLM rollouts). Use after score_thoughts to pick a high-UCB branch path."
+    )]
+    fn mcts_select_path(
+        &self,
+        Parameters(input): Parameters<MctsSelectPathInput>,
+    ) -> CallToolResult {
+        let started = std::time::Instant::now();
+        let result = {
+            let store = lock_or_return!(self.deliberations, "deliberation");
+            store.mcts_select_path(input)
+        };
+        self.obs
+            .record_tool_latency("mcts_select_path", started.elapsed());
+        match result {
+            Ok(out) => json_tool_success(&out),
+            Err(err) => json_tool_error(&ErrorEnvelope::from_store_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Query cross-session failure-mode memory (scaffold-only frontiers, low quality, unresolved verification). Returns interventions for the host agent."
+    )]
+    fn query_failure_memory(
+        &self,
+        Parameters(input): Parameters<QueryFailureMemoryInput>,
+    ) -> CallToolResult {
+        let mem = lock_or_return!(self.failure_memory, "failure_memory");
+        let limit = sanitize_limit(i64::from(input.limit.unwrap_or(20)), 1, 100);
+        let mode_filter = input.mode.as_deref();
+        let mut patterns: Vec<FailureModeRecord> = mem.values().cloned().collect();
+        if let Some(mode) = mode_filter {
+            patterns.retain(|p| p.mode.eq_ignore_ascii_case(mode));
+        }
+        patterns.sort_by_key(|b| std::cmp::Reverse(b.occurrence_count));
+        patterns.truncate(limit);
+        let coaching: Vec<String> = patterns
+            .iter()
+            .map(|p| {
+                format!(
+                    "[{}] {} (×{})",
+                    p.pattern_id, p.intervention, p.occurrence_count
+                )
+            })
+            .collect();
+        json_tool_success(&QueryFailureMemoryResult {
+            patterns,
+            coaching,
+            semantic_engine: "host_agent".to_string(),
+        })
+    }
+
+    #[tool(
+        description = "Get next_action coaching, graph authorship stats, and failure warnings for an active deliberation without running a full thinking mode."
+    )]
+    fn get_reasoning_coaching(
+        &self,
+        Parameters(input): Parameters<GetReasoningCoachingInput>,
+    ) -> CallToolResult {
+        let result = {
+            let store = lock_or_return!(self.deliberations, "deliberation");
+            store.session_coaching(&input.deliberation_id, None)
+        };
+        match result {
+            Ok((next_action, authorship, failure_pattern_warnings)) => {
+                json_tool_success(&GetReasoningCoachingResult {
+                    deliberation_id: input.deliberation_id,
+                    next_action,
+                    authorship,
+                    failure_pattern_warnings,
+                    semantic_engine: "host_agent".to_string(),
+                })
+            }
+            Err(err) => json_tool_error(&ErrorEnvelope::from_store_error(err)),
+        }
+    }
+
+    #[tool(
         description = "Apply an algorithm template (Binary Search, Divide-and-Conquer, Proof by Contradiction, Induction, Means-Ends Analysis, or Dynamic Programming) to structure reasoning within a deliberation. Generates template-specific nodes with ordered execution constraints (depends_on edges) to scaffold rigorous computational thinking.\n\nEach template constrains the deliberation DAG to follow known algorithmic patterns. For example, Binary Search creates nodes for lower_bound, upper_bound, midpoint_probe, and predicate evaluation in strict sequence. Divide-and-Conquer creates subproblem nodes and a final merge node.\n\nUse auto_expand=true to automatically expand the template to generate all template nodes; set to false to generate only the root template node and let the agent expand incrementally via expand_thoughts."
     )]
     fn apply_algorithm_template(
@@ -2123,10 +2318,10 @@ exactly what weights are active after normalization."
         use reasonkit_mem::retrieval::fusion::{FusionEngine, to_ranked_results};
         let fusion_engine = FusionEngine::rrf(60);
         let mut results_map = std::collections::HashMap::new();
-        
+
         // Add dense results
         results_map.insert("dense".to_string(), to_ranked_results(dense_results));
-        
+
         // TODO: In the future, add sparse (BM25) results here:
         // results_map.insert("sparse".to_string(), to_ranked_results(sparse_results));
 
@@ -2144,11 +2339,28 @@ exactly what weights are active after normalization."
             }
         }
 
+        let failure_coaching = self
+            .failure_memory
+            .lock()
+            .ok()
+            .map(|mem| {
+                let mut patterns: Vec<_> = mem.values().collect();
+                patterns.sort_by_key(|b| std::cmp::Reverse(b.occurrence_count));
+                patterns
+                    .into_iter()
+                    .take(5)
+                    .map(|p| format!("[{}] {}", p.pattern_id, p.intervention))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
         self.obs
             .record_tool_latency("think_query", started.elapsed());
         json_tool_success(&ThinkQueryResult {
             results: final_results,
             latency_ms: started.elapsed().as_millis(),
+            failure_coaching,
+            semantic_engine: "host_agent".to_string(),
         })
     }
 }
@@ -2943,6 +3155,7 @@ impl DeliberationStore {
             score: None,
             tags: vec!["root".to_string()],
             provenance: root_provenance.clone(),
+            node_type: ThoughtNodeType::default(),
         };
 
         let mut session = DeliberationSession {
@@ -3286,6 +3499,7 @@ impl DeliberationStore {
             score: None,
             tags: vec!["got".to_string(), "merged".to_string()],
             provenance: analysis.clone(),
+            node_type: ThoughtNodeType::default(),
         };
         session.insert_node(merged);
 
@@ -3383,6 +3597,7 @@ impl DeliberationStore {
             score: None,
             tags: vec!["got".to_string(), "distilled".to_string()],
             provenance: analysis.clone(),
+            node_type: ThoughtNodeType::default(),
         };
         session.insert_node(node);
 
@@ -3507,6 +3722,7 @@ impl DeliberationStore {
                 "feedback-loop".to_string(),
             ],
             provenance: analysis.clone(),
+            node_type: ThoughtNodeType::default(),
         };
         let edge = ThoughtEdge {
             edge_id: make_id("edge"),
@@ -3625,6 +3841,7 @@ impl DeliberationStore {
                         "sot_skeleton_scaffold_heuristic",
                         vec![source_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 };
                 session.insert_node(node);
                 let edge = ThoughtEdge {
@@ -3889,6 +4106,7 @@ impl DeliberationStore {
                             "sot_elaboration_scaffold_heuristic",
                             vec![skeleton_id.clone()],
                         ),
+                        node_type: ThoughtNodeType::default(),
                     };
                     let edge = ThoughtEdge {
                         edge_id: make_id("edge"),
@@ -4089,6 +4307,12 @@ impl DeliberationStore {
                 ),
                 frontier_nodes: session.frontier.clone(),
                 created_nodes,
+                expansion_contract: Vec::new(),
+                agent_authoring_required: true,
+                scaffold_warnings: vec![
+                    "SoT skeletons require agent elaboration via add_thought_node or run_skeleton_elaboration prompt_pack"
+                        .to_string(),
+                ],
                 analysis: started.analysis,
             });
         }
@@ -4097,6 +4321,7 @@ impl DeliberationStore {
         let count = sanitize_limit(input.count.unwrap_or(3), 3, 16);
         let analysis = heuristic_metadata("tot_expand_heuristic", parent_ids.clone());
         let mut created = Vec::new();
+        let mut contract_inputs: Vec<(String, String, String)> = Vec::new();
 
         for parent in &parent_ids {
             let parent_node = session
@@ -4110,17 +4335,29 @@ impl DeliberationStore {
                     break;
                 }
                 let node_id = make_id("node");
-                let content = build_branch_content(&parent_node.content, strategy, idx);
+                let branch_id = format!("b{}", idx + 1);
+                let template_hint = hypothesis_template(idx, &parent_node.content);
+                let content = format!(
+                    "[SCAFFOLD — host agent must replace via add_thought_node]\n{}\n\nTemplate: {}",
+                    build_branch_content(&parent_node.content, strategy, idx),
+                    template_hint
+                );
                 let node = DeliberationNode {
                     node_id: node_id.clone(),
                     parent_ids: vec![parent.clone()],
                     content,
-                    branch_id: Some(format!("b{}", idx + 1)),
+                    branch_id: Some(branch_id.clone()),
                     created_at: chrono::Utc::now().to_rfc3339(),
                     score: None,
-                    tags: vec!["expanded".to_string()],
+                    tags: vec![
+                        "expanded".to_string(),
+                        "scaffold".to_string(),
+                        "protocol:expand".to_string(),
+                    ],
                     provenance: analysis.clone(),
+                    node_type: ThoughtNodeType::Thought,
                 };
+                contract_inputs.push((node_id.clone(), branch_id, parent_node.content.clone()));
                 session.insert_node(node.clone());
                 created.push(node);
                 session.frontier.push(node_id);
@@ -4134,12 +4371,22 @@ impl DeliberationStore {
         }
 
         let created_count = created.len();
+        let expansion_contract = build_expansion_contract(&contract_inputs);
+        let scaffold_warnings = vec![
+            "Frontier scaffolds are not agent reasoning; call add_thought_node per expansion_contract entry."
+                .to_string(),
+        ];
         session.record_analysis(analysis.clone());
         Ok(ExpandThoughtsResult {
             deliberation_id: session.deliberation_id.clone(),
             created_nodes: created,
             frontier_nodes: session.frontier.clone(),
-            expansion_summary: format!("expanded {created_count} nodes"),
+            expansion_summary: format!(
+                "expanded {created_count} scaffold nodes; agent authoring required before score_thoughts"
+            ),
+            expansion_contract,
+            agent_authoring_required: true,
+            scaffold_warnings,
             analysis,
         })
     }
@@ -4630,15 +4877,48 @@ impl DeliberationStore {
             ]
         });
 
+        let authorship = session_authorship(session);
+        let unresolved = session
+            .verification_matrix
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    VerificationStatus::SourceConflict | VerificationStatus::DataDeficit
+                )
+            })
+            .count();
+        let assumption_blockers = blocking_assumption_ids(session);
+        let node_views = session_node_views(session);
+        let ctx = PipelineContext {
+            goal: &session.goal,
+            constraints: &session.constraints,
+            nodes: &node_views,
+            frontier: &session.frontier,
+            authorship: &authorship,
+            verification_unresolved: unresolved,
+            blocking_assumptions: &assumption_blockers,
+        };
+
+        let mut pipeline_blockers = Vec::new();
         let findings = stages
             .iter()
-            .map(|stage| StageFinding {
-                stage: stage.clone(),
-                finding: format!("{stage}: heuristic marker completed"),
-                confidence: 0.72,
-                confidence_basis: "stage marker only; no model-backed stage analysis invoked"
-                    .to_string(),
-                analysis: analysis.clone(),
+            .map(|stage| {
+                let artifact: PipelineStageArtifact = run_pipeline_stage(stage, &ctx);
+                if !artifact.gate.passed {
+                    pipeline_blockers.extend(artifact.gate.blockers.clone());
+                }
+                StageFinding {
+                    stage: artifact.stage,
+                    finding: artifact.finding,
+                    confidence: artifact.confidence,
+                    confidence_basis: artifact.confidence_basis,
+                    structured: artifact.structured,
+                    gate_passed: artifact.gate.passed,
+                    gate_blockers: artifact.gate.blockers,
+                    agent_tasks: artifact.agent_tasks,
+                    analysis: analysis.clone(),
+                }
             })
             .collect::<Vec<_>>();
 
@@ -4649,8 +4929,6 @@ impl DeliberationStore {
                     VerificationStatus::SourceConflict | VerificationStatus::DataDeficit
                 )
         });
-        let assumption_blockers = blocking_assumption_ids(session);
-
         let mut evidence_gaps = if session.verification_matrix.iter().any(|e| {
             matches!(
                 e.status,
@@ -4666,8 +4944,24 @@ impl DeliberationStore {
                 "Assumption needs verification or resolution: {assumption_id}"
             ));
         }
+        let pipeline_has_blockers = !pipeline_blockers.is_empty();
+        for b in pipeline_blockers {
+            if !evidence_gaps.contains(&b) {
+                evidence_gaps.push(b);
+            }
+        }
+        if authorship.frontier_scaffold_only {
+            evidence_gaps.push(
+                "Pipeline blocked: frontier is scaffold-only; add agent-authored thoughts"
+                    .to_string(),
+            );
+        }
 
-        let route = if has_critical_unresolved || !assumption_blockers.is_empty() {
+        let route = if has_critical_unresolved
+            || !assumption_blockers.is_empty()
+            || authorship.frontier_scaffold_only
+            || pipeline_has_blockers
+        {
             RouteDecision::GatherMoreEvidence
         } else if evidence_gaps.is_empty() {
             RouteDecision::ProceedWithCaveats
@@ -4683,7 +4977,7 @@ impl DeliberationStore {
             stage_findings: findings,
             route_decision: route,
             confidence_rationale:
-                "Heuristic stage completion markers + verification gate applied; no semantic model calibration"
+                "Protocol pipeline stages with per-stage gates + verification/authorship; no server-side LLM calibration"
                     .to_string(),
             evidence_gaps,
             analysis,
@@ -4987,6 +5281,7 @@ impl DeliberationStore {
             score: None,
             tags: node_tags,
             provenance: analysis.clone(),
+            node_type: ThoughtNodeType::Thought,
         };
 
         session.insert_node(node);
@@ -5005,6 +5300,152 @@ impl DeliberationStore {
             edge_created: edge_opt,
             frontier_nodes: session.frontier.clone(),
             analysis,
+        })
+    }
+
+    fn record_reasoning_action(
+        &mut self,
+        input: RecordReasoningActionInput,
+    ) -> Result<RecordReasoningActionResult, String> {
+        let session = self.get_mut(&input.deliberation_id)?;
+        if session.nodes.len() >= session.limits.max_nodes as usize {
+            return Err("capacity limit reached: max_nodes exceeded".to_string());
+        }
+        let parent_ids = if let Some(ref pid) = input.parent_node_id {
+            if !session.nodes.contains_key(pid) {
+                return Err(format!("unknown parent node: {pid}"));
+            }
+            vec![pid.clone()]
+        } else {
+            Vec::new()
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let node_id = make_id("node");
+        let status = input
+            .status
+            .as_deref()
+            .map(parse_action_status)
+            .unwrap_or(ActionStatus::Planned);
+        let content = format!(
+            "[ACTION] tool={} status={:?}\nparams={}",
+            input.tool_name,
+            status,
+            input.parameters.clone().unwrap_or_else(|| json!({}))
+        );
+        let analysis = heuristic_metadata("react_action", parent_ids.clone());
+        let mut tags = vec!["react".to_string(), "action".to_string()];
+        if let Some(extra) = input.tags {
+            tags.extend(extra);
+        }
+        let node = DeliberationNode {
+            node_id: node_id.clone(),
+            parent_ids,
+            content,
+            branch_id: input.branch_id,
+            created_at: now,
+            score: None,
+            tags,
+            provenance: analysis.clone(),
+            node_type: ThoughtNodeType::Action {
+                tool_name: input.tool_name.clone(),
+                parameters: input.parameters.clone().unwrap_or_else(|| json!({})),
+                status,
+            },
+        };
+        session.insert_node(node);
+        if input.add_to_frontier.unwrap_or(false) {
+            session.frontier.push(node_id.clone());
+        }
+        session.record_analysis(analysis.clone());
+        Ok(RecordReasoningActionResult {
+            deliberation_id: session.deliberation_id.clone(),
+            action_node_id: node_id,
+            frontier_nodes: session.frontier.clone(),
+            analysis,
+        })
+    }
+
+    fn record_reasoning_observation(
+        &mut self,
+        input: RecordReasoningObservationInput,
+    ) -> Result<RecordReasoningObservationResult, String> {
+        let session = self.get_mut(&input.deliberation_id)?;
+        if !session.nodes.contains_key(&input.action_node_id) {
+            return Err(format!("unknown action_node_id: {}", input.action_node_id));
+        }
+        if session.nodes.len() >= session.limits.max_nodes as usize {
+            return Err("capacity limit reached: max_nodes exceeded".to_string());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let node_id = make_id("node");
+        let result = input.result.clone().unwrap_or_else(|| json!({}));
+        let content = format!(
+            "[OBSERVATION] action={}\nresult={}",
+            input.action_node_id, result
+        );
+        let analysis = heuristic_metadata("react_observation", vec![input.action_node_id.clone()]);
+        let node = DeliberationNode {
+            node_id: node_id.clone(),
+            parent_ids: vec![input.action_node_id.clone()],
+            content,
+            branch_id: Some("observation".to_string()),
+            created_at: now,
+            score: None,
+            tags: vec![
+                "react".to_string(),
+                "observation".to_string(),
+                "agent-authored".to_string(),
+            ],
+            provenance: analysis.clone(),
+            node_type: ThoughtNodeType::Observation {
+                action_node_id: input.action_node_id.clone(),
+                result: result.clone(),
+            },
+        };
+        session.insert_node(node);
+        session.record_analysis(analysis.clone());
+        Ok(RecordReasoningObservationResult {
+            deliberation_id: session.deliberation_id.clone(),
+            observation_node_id: node_id,
+            action_node_id: input.action_node_id,
+            result,
+            analysis,
+        })
+    }
+
+    fn mcts_select_path(&self, input: MctsSelectPathInput) -> Result<MctsSelectPathResult, String> {
+        let session = self
+            .deliberations
+            .get(&input.deliberation_id)
+            .ok_or_else(|| "unknown deliberation_id".to_string())?;
+        let root_ids = if let Some(ids) = input.root_node_ids.clone() {
+            ids
+        } else {
+            session
+                .nodes
+                .values()
+                .filter(|n| n.parent_ids.is_empty())
+                .map(|n| n.node_id.clone())
+                .collect()
+        };
+        if root_ids.is_empty() {
+            return Err("no root nodes available for MCTS".to_string());
+        }
+        let views = session_node_views(session);
+        let mcts = mcts_recommend_path(
+            &views,
+            &session.children_by_parent,
+            &root_ids,
+            sanitize_limit(i64::from(input.iterations.unwrap_or(40)), 5, 500),
+            input.exploration_constant.unwrap_or(1.41),
+        );
+        Ok(MctsSelectPathResult {
+            deliberation_id: session.deliberation_id.clone(),
+            recommended_path: mcts.recommended_path,
+            path_score: mcts.path_score,
+            iterations_run: mcts.iterations_run,
+            exploration_constant: mcts.exploration_constant,
+            analysis: heuristic_metadata("mcts_structural", root_ids),
         })
     }
 
@@ -5053,6 +5494,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(lb_id.clone());
 
@@ -5073,6 +5515,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(ub_id.clone());
 
@@ -5093,6 +5536,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![lb_id.clone(), ub_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(mp_id.clone());
 
@@ -5110,6 +5554,7 @@ impl DeliberationStore {
                         "predicate".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", vec![mp_id.clone()]),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(pred_id.clone());
 
@@ -5189,6 +5634,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(base_id.clone());
 
@@ -5211,6 +5657,7 @@ impl DeliberationStore {
                             "algorithm_of_thoughts",
                             vec![base_id.clone()],
                         ),
+                        node_type: ThoughtNodeType::default(),
                     });
                     generated_node_ids.push(sp_id.clone());
                     subproblem_ids.push(sp_id);
@@ -5231,6 +5678,7 @@ impl DeliberationStore {
                         "merge".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", subproblem_ids.clone()),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(merge_id.clone());
 
@@ -5304,6 +5752,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(hyp_id.clone());
 
@@ -5320,6 +5769,7 @@ impl DeliberationStore {
                         "negated".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", vec![hyp_id.clone()]),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(neg_id.clone());
 
@@ -5336,6 +5786,7 @@ impl DeliberationStore {
                         "contradiction".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", vec![neg_id.clone()]),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(contra_id.clone());
 
@@ -5404,6 +5855,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(base_id.clone());
 
@@ -5420,6 +5872,7 @@ impl DeliberationStore {
                         "hypothesis".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", vec![base_id.clone()]),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(hyp_id.clone());
 
@@ -5436,6 +5889,7 @@ impl DeliberationStore {
                         "step".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", vec![hyp_id.clone()]),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(step_id.clone());
 
@@ -5452,6 +5906,7 @@ impl DeliberationStore {
                         "conclusion".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", vec![step_id.clone()]),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(concl_id.clone());
 
@@ -5531,6 +5986,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(curr_id.clone());
 
@@ -5550,6 +6006,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(goal_id.clone());
 
@@ -5571,6 +6028,7 @@ impl DeliberationStore {
                             "algorithm_of_thoughts",
                             vec![curr_id.clone(), goal_id.clone()],
                         ),
+                        node_type: ThoughtNodeType::default(),
                     });
                     generated_node_ids.push(op_id.clone());
                     op_ids.push(op_id);
@@ -5592,6 +6050,7 @@ impl DeliberationStore {
                             format!("subgoal_{}", i + 1),
                         ],
                         provenance: heuristic_metadata("algorithm_of_thoughts", op_ids.clone()),
+                        node_type: ThoughtNodeType::default(),
                     });
                     generated_node_ids.push(sg_id);
                 }
@@ -5649,6 +6108,7 @@ impl DeliberationStore {
                         "algorithm_of_thoughts",
                         vec![input.root_node_id.clone()],
                     ),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(state_id.clone());
 
@@ -5670,6 +6130,7 @@ impl DeliberationStore {
                             "algorithm_of_thoughts",
                             vec![state_id.clone()],
                         ),
+                        node_type: ThoughtNodeType::default(),
                     });
                     generated_node_ids.push(base_id.clone());
                     base_ids.push(base_id);
@@ -5691,6 +6152,7 @@ impl DeliberationStore {
                         "recurrence".to_string(),
                     ],
                     provenance: heuristic_metadata("algorithm_of_thoughts", base_ids.clone()),
+                    node_type: ThoughtNodeType::default(),
                 });
                 generated_node_ids.push(recur_id.clone());
 
@@ -5932,6 +6394,19 @@ impl DeliberationStore {
             ));
         }
 
+        let authorship = session_authorship(session);
+        if authorship.frontier_scaffold_only {
+            blocking_gaps.push(
+                "Frontier is scaffold-only; add agent-authored nodes before convergence"
+                    .to_string(),
+            );
+        } else if authorship.agent_authored == 0 && authorship.scaffold_nodes > 0 {
+            blocking_gaps.push(
+                "No agent-authored nodes in session; replace scaffolds with add_thought_node"
+                    .to_string(),
+            );
+        }
+
         let ready = blocking_gaps.is_empty() && !session.frontier.is_empty();
         let (route_decision, summary_node_id) = if ready {
             if session.nodes.len() >= session.limits.max_nodes as usize {
@@ -5968,6 +6443,7 @@ impl DeliberationStore {
                 score: Some(quality_score),
                 tags: vec!["converged".to_string(), "checkpointed".to_string()],
                 provenance: analysis.clone(),
+                node_type: ThoughtNodeType::default(),
             };
             session.insert_node(node);
             for source_id in &source_node_ids {
@@ -6066,6 +6542,7 @@ impl DeliberationStore {
                         format!("{:?}", input.pattern).to_lowercase(),
                     ],
                     provenance: analysis.clone(),
+                    node_type: ThoughtNodeType::default(),
                 };
                 session.insert_node(node);
                 created_node_ids.push(node_id.clone());
@@ -6500,6 +6977,45 @@ impl DeliberationStore {
         self.deliberations
             .get_mut(deliberation_id)
             .ok_or_else(|| "unknown deliberation_id".to_string())
+    }
+
+    fn session_coaching(
+        &self,
+        deliberation_id: &str,
+        last_tool: Option<&str>,
+    ) -> Result<(NextAction, GraphAuthorshipStats, Vec<String>), String> {
+        let session = self
+            .deliberations
+            .get(deliberation_id)
+            .ok_or_else(|| "unknown deliberation_id".to_string())?;
+        let authorship = session_authorship(session);
+        let unresolved_critical = session
+            .verification_matrix
+            .iter()
+            .filter(|e| {
+                e.critical
+                    && matches!(
+                        e.status,
+                        VerificationStatus::SourceConflict | VerificationStatus::DataDeficit
+                    )
+            })
+            .count();
+        let blockers = blocking_assumption_ids(session);
+        let next_action = compute_next_action(
+            &authorship,
+            &session.frontier,
+            unresolved_critical,
+            &blockers,
+            last_tool,
+        );
+        let quality = quick_quality_score(session);
+        let mode_label = format!("{:?}", session.mode).to_ascii_lowercase();
+        let warnings: Vec<String> =
+            detect_failure_patterns(&mode_label, &authorship, quality, unresolved_critical)
+                .into_iter()
+                .map(|r| format!("{}: {}", r.pattern_id, r.intervention))
+                .collect();
+        Ok((next_action, authorship, warnings))
     }
 
     #[cfg(test)]
@@ -10738,9 +11254,18 @@ fn provider_capabilities() -> Value {
         ]
     });
     json!({
+        "semantic_engine": "host_agent",
         "active_mode": AnalysisMode::Heuristic,
         "implemented_modes": [AnalysisMode::Heuristic],
         "planned_modes": [AnalysisMode::ModelBacked],
+        "agent_native_protocol": {
+            "description": "Host agent authors reasoning; server provides DAG, gates, and coaching",
+            "primary_authoring_tool": "add_thought_node",
+            "react_tools": ["record_reasoning_action", "record_reasoning_observation"],
+            "coaching_tools": ["get_reasoning_coaching", "query_failure_memory"],
+            "search_tools": ["mcts_select_path", "think_query"],
+            "coaching_field": "next_action on run_thinking_mode and get_reasoning_coaching",
+        },
         "provider_boundaries": {
             "model_backed": model_boundary,
             "retrieval": retrieval_boundary,
@@ -11303,6 +11828,10 @@ struct HotMemoryEntryResult {
 struct ThinkQueryResult {
     results: Vec<HotMemoryEntryResult>,
     latency_ms: u128,
+    /// Cross-session failure-mode hints (host agent protocol; not LLM-generated).
+    #[serde(default)]
+    failure_coaching: Vec<String>,
+    semantic_engine: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -11402,6 +11931,11 @@ struct RunThinkingModeResult {
     map: Option<MapModeResult>,
     sketch: Option<SketchModeResult>,
     test: Option<TestModeResult>,
+    /// Coaching hint for the host agent (no server-side LLM).
+    next_action: NextAction,
+    graph_authorship: GraphAuthorshipStats,
+    semantic_engine: String,
+    failure_pattern_warnings: Vec<String>,
     notes: Vec<String>,
     analysis: AnalysisMetadata,
 }
@@ -11969,6 +12503,70 @@ struct DeliberationNode {
     score: Option<f64>,
     tags: Vec<String>,
     provenance: AnalysisMetadata,
+    /// Agent-native protocol: thought (default), action, observation, reflection (ReAct).
+    #[serde(default)]
+    #[schemars(skip)]
+    node_type: ThoughtNodeType,
+}
+
+impl DeliberationNode {
+    #[allow(clippy::too_many_arguments, dead_code)]
+    fn thought(
+        node_id: String,
+        parent_ids: Vec<String>,
+        content: String,
+        branch_id: Option<String>,
+        created_at: String,
+        score: Option<f64>,
+        tags: Vec<String>,
+        provenance: AnalysisMetadata,
+    ) -> Self {
+        Self {
+            node_id,
+            parent_ids,
+            content,
+            branch_id,
+            created_at,
+            score,
+            tags,
+            provenance,
+            node_type: ThoughtNodeType::default(),
+        }
+    }
+}
+
+fn parse_action_status(raw: &str) -> ActionStatus {
+    match raw.to_ascii_lowercase().as_str() {
+        "submitted" => ActionStatus::Submitted,
+        "complete" | "completed" | "done" => ActionStatus::Complete,
+        "failed" | "error" => ActionStatus::Failed,
+        _ => ActionStatus::Planned,
+    }
+}
+
+fn deliberation_node_view(node: &DeliberationNode) -> NodeView {
+    NodeView {
+        node_id: node.node_id.clone(),
+        content: node.content.clone(),
+        tags: node.tags.clone(),
+        parent_ids: node.parent_ids.clone(),
+        score: node.score,
+        branch_id: node.branch_id.clone(),
+        node_type: node.node_type.clone(),
+    }
+}
+
+fn session_node_views(session: &DeliberationSession) -> HashMap<String, NodeView> {
+    session
+        .nodes
+        .iter()
+        .map(|(id, n)| (id.clone(), deliberation_node_view(n)))
+        .collect()
+}
+
+fn session_authorship(session: &DeliberationSession) -> GraphAuthorshipStats {
+    let views = session_node_views(session);
+    graph_authorship_stats(&views, &session.frontier)
 }
 
 /// Typed directed edges for Graph-of-Thoughts workflows (see `docs/research/SOURCES.md`).
@@ -12251,6 +12849,105 @@ struct AddThoughtNodeResult {
     edge_created: Option<ThoughtEdge>,
     frontier_nodes: Vec<String>,
     analysis: AnalysisMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(transform = vertex_compat_schema)]
+struct RecordReasoningActionInput {
+    deliberation_id: String,
+    tool_name: String,
+    #[serde(default)]
+    parameters: Option<Value>,
+    #[serde(default)]
+    parent_node_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    branch_id: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_opt_bool")]
+    add_to_frontier: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct RecordReasoningActionResult {
+    deliberation_id: String,
+    action_node_id: String,
+    frontier_nodes: Vec<String>,
+    analysis: AnalysisMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(transform = vertex_compat_schema)]
+struct RecordReasoningObservationInput {
+    deliberation_id: String,
+    action_node_id: String,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct RecordReasoningObservationResult {
+    deliberation_id: String,
+    observation_node_id: String,
+    action_node_id: String,
+    result: Value,
+    analysis: AnalysisMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(transform = vertex_compat_schema)]
+struct MctsSelectPathInput {
+    deliberation_id: String,
+    #[serde(default)]
+    root_node_ids: Option<Vec<String>>,
+    #[serde(default)]
+    iterations: Option<u32>,
+    #[serde(default)]
+    exploration_constant: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct MctsSelectPathResult {
+    deliberation_id: String,
+    recommended_path: Vec<String>,
+    path_score: f64,
+    iterations_run: usize,
+    exploration_constant: f64,
+    analysis: AnalysisMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(transform = vertex_compat_schema)]
+struct QueryFailureMemoryInput {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct QueryFailureMemoryResult {
+    patterns: Vec<FailureModeRecord>,
+    coaching: Vec<String>,
+    semantic_engine: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(transform = vertex_compat_schema)]
+struct GetReasoningCoachingInput {
+    deliberation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct GetReasoningCoachingResult {
+    deliberation_id: String,
+    next_action: NextAction,
+    authorship: GraphAuthorshipStats,
+    failure_pattern_warnings: Vec<String>,
+    semantic_engine: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -12539,6 +13236,9 @@ struct ExpandThoughtsResult {
     created_nodes: Vec<DeliberationNode>,
     frontier_nodes: Vec<String>,
     expansion_summary: String,
+    expansion_contract: Vec<agent_protocol::ExpansionContractItem>,
+    agent_authoring_required: bool,
+    scaffold_warnings: Vec<String>,
     analysis: AnalysisMetadata,
 }
 
@@ -13311,6 +14011,14 @@ struct StageFinding {
     finding: String,
     confidence: f64,
     confidence_basis: String,
+    #[serde(default)]
+    structured: Value,
+    #[serde(default)]
+    gate_passed: bool,
+    #[serde(default)]
+    gate_blockers: Vec<String>,
+    #[serde(default)]
+    agent_tasks: Vec<String>,
     analysis: AnalysisMetadata,
 }
 
@@ -13879,29 +14587,53 @@ fn read_reasoning_resource_payload(store: &DeliberationStore, uri: &str) -> Resu
             .ok_or_else(|| "unknown deliberation/session id".to_string())?;
 
         let payload = match kind {
-            "graph" => json!({
-                "deliberation_id": session.deliberation_id,
-                "nodes": session.nodes,
-                "edges": session.edges,
-                "indexes": {
-                    "children_by_parent": session.children_by_parent,
-                    "branch_index": session.branch_index,
-                    "strict_adjacency": session.strict_adjacency,
-                },
-                "edge_kinds": [
-                    "supports",
-                    "conflicts",
-                    "depends_on",
-                    "refines",
-                    "subsumes",
-                    "analogous_to",
-                    "contradicts_fatally",
-                    "temporally_precedes",
-                    "requires_grounding",
-                    "contextualizes",
-                    "exemplifies"
-                ],
-            }),
+            "graph" => {
+                let authorship = session_authorship(session);
+                let nodes_enriched: HashMap<String, Value> = session
+                    .nodes
+                    .iter()
+                    .map(|(id, n)| {
+                        let role = if is_agent_authored(&deliberation_node_view(n)) {
+                            "agent_authored"
+                        } else if is_scaffold_node(&deliberation_node_view(n)) {
+                            "scaffold"
+                        } else {
+                            "system"
+                        };
+                        (
+                            id.clone(),
+                            json!({
+                                "node": n,
+                                "authorship_role": role,
+                            }),
+                        )
+                    })
+                    .collect();
+                json!({
+                    "deliberation_id": session.deliberation_id,
+                    "authorship": authorship,
+                    "nodes": nodes_enriched,
+                    "edges": session.edges,
+                    "indexes": {
+                        "children_by_parent": session.children_by_parent,
+                        "branch_index": session.branch_index,
+                        "strict_adjacency": session.strict_adjacency,
+                    },
+                    "edge_kinds": [
+                        "supports",
+                        "conflicts",
+                        "depends_on",
+                        "refines",
+                        "subsumes",
+                        "analogous_to",
+                        "contradicts_fatally",
+                        "temporally_precedes",
+                        "requires_grounding",
+                        "contextualizes",
+                        "exemplifies"
+                    ],
+                })
+            }
             "frontier" => json!({
                 "deliberation_id": session.deliberation_id,
                 "frontier": session.frontier,
@@ -15777,6 +16509,7 @@ mod t3_3a_metacognition {
             score,
             tags: tags.iter().map(|s| s.to_string()).collect(),
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
         session.insert_node(node);
     }
@@ -16337,6 +17070,7 @@ mod add_thought_node_tests {
             score: None,
             tags: vec![],
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
         session.nodes.insert(parent_id.to_string(), parent);
         store
@@ -16531,6 +17265,7 @@ mod add_thought_node_tests {
             score: None,
             tags: vec![],
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
         let node_b = DeliberationNode {
             node_id: b_id.to_string(),
@@ -16541,6 +17276,7 @@ mod add_thought_node_tests {
             score: None,
             tags: vec![],
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
         let node_c = DeliberationNode {
             node_id: c_id.to_string(),
@@ -16551,6 +17287,7 @@ mod add_thought_node_tests {
             score: None,
             tags: vec![],
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
 
         session.nodes.insert(a_id.to_string(), node_a);
@@ -16596,6 +17333,7 @@ mod add_thought_node_tests {
                 score: None,
                 tags: vec![],
                 provenance: heuristic_metadata("test", vec![]),
+                node_type: ThoughtNodeType::default(),
             };
             session.nodes.insert(format!("node-{}", i), node);
         }
@@ -16712,6 +17450,7 @@ mod add_thought_node_tests {
             tags: vec!["test".to_string()],
             created_at: "2025-01-01".to_string(),
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
 
         let node2 = DeliberationNode {
@@ -16723,6 +17462,7 @@ mod add_thought_node_tests {
             tags: vec!["test".to_string()],
             created_at: "2025-01-01".to_string(),
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
 
         let node3 = DeliberationNode {
@@ -16734,6 +17474,7 @@ mod add_thought_node_tests {
             tags: vec!["test".to_string()],
             created_at: "2025-01-01".to_string(),
             provenance: heuristic_metadata("test", vec![]),
+            node_type: ThoughtNodeType::default(),
         };
 
         let nodes = vec![
@@ -16810,16 +17551,13 @@ mod reasoning_loop_integration_tests {
 
             // 1. Add some entries to the hot cache directly (simulating prior thoughts being encoded)
             let cache = &server.hot_memory;
-            let entry = HotMemoryEntry {
-                id: ::uuid::Uuid::new_v4(),
-                content: "Hot cache is blazing fast".to_string(),
-                embedding: vec![0.5; 1536],
-                metadata: serde_json::json!({"test": true}),
-                created_at: std::time::Instant::now(),
-                accessed_at: std::time::Instant::now(),
-                access_count: 1,
-            };
-            cache.put(entry.clone());
+            let entry = HotMemoryEntry::new(
+                uuid::Uuid::new_v4(),
+                "Hot cache is blazing fast".to_string(),
+                vec![0.5; 1536],
+                serde_json::json!({"test": true}),
+            );
+            cache.put(entry.clone()).await.expect("hot cache put");
 
             // 2. Test the think_query fast-path API
             let query_input = ThinkQueryInput {
@@ -16828,15 +17566,20 @@ mod reasoning_loop_integration_tests {
                 limit: Some(5),
                 min_score: Some(0.1),
             };
-            
+
             let query_res = server.think_query(Parameters(query_input));
-            assert!(!query_res.is_error, "think_query should not return error");
-            
-            let json_val = serde_json::from_str::<serde_json::Value>(&query_res.content[0].text).unwrap();
+            assert_ne!(query_res.is_error, Some(true), "think_query should succeed");
+
+            let value = serde_json::to_value(&query_res).expect("result json");
+            let text = value["content"][0]["text"].as_str().expect("text payload");
+            let json_val = serde_json::from_str::<serde_json::Value>(text).unwrap();
             let results = json_val.get("results").unwrap().as_array().unwrap();
             assert!(!results.is_empty(), "Expected results from think_query");
             let first_result = results[0].as_object().unwrap();
-            assert_eq!(first_result.get("content").unwrap().as_str().unwrap(), "Hot cache is blazing fast");
+            assert_eq!(
+                first_result.get("content").unwrap().as_str().unwrap(),
+                "Hot cache is blazing fast"
+            );
         });
     }
 }

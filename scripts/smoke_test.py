@@ -437,6 +437,43 @@ def main() -> int:
                 "add_to_frontier": False,
             },
         )
+        added_payload = parse_text_result(added_node)
+        coaching = call_tool(
+            proc,
+            3221,
+            "get_reasoning_coaching",
+            {"deliberation_id": got_id},
+        )
+        coaching_payload = parse_text_result(coaching)
+        assert coaching_payload.get("next_action"), "get_reasoning_coaching must return next_action"
+        react_action = call_tool(
+            proc,
+            3222,
+            "record_reasoning_action",
+            {
+                "deliberation_id": got_id,
+                "tool_name": "smoke_probe",
+                "parameters": {"probe": True},
+                "parent_node_id": added_payload["node_id"],
+            },
+        )
+        action_payload = parse_text_result(react_action)
+        call_tool(
+            proc,
+            3223,
+            "record_reasoning_observation",
+            {
+                "deliberation_id": got_id,
+                "action_node_id": action_payload["action_node_id"],
+                "result": {"ok": True},
+            },
+        )
+        call_tool(
+            proc,
+            3224,
+            "query_failure_memory",
+            {"limit": 5},
+        )
         algorithm = call_tool(
             proc,
             323,

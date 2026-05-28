@@ -97,10 +97,12 @@ The compatibility mapping is straightforward:
 
 Reasoning is useless if it's based on fabricated facts. ReasonKit Think enforces **CoVe (Chain of Verification)** and **Triangulation**.
 
-When you trigger a deep deliberation, the server automatically builds a **Verification Matrix**:
-1. **Extracts Claims:** Pulls out factual or architectural assertions from the AI's thoughts.
-2. **Evaluates Evidence:** Checks if claims are supported by Tier 1 sources (docs, codebase, verified logs).
-3. **Fails Closed:** If a critical claim has conflicting sources (`SOURCE_CONFLICT`) or missing data (`DATA_DEFICIT`), the governance route automatically returns `GATHER_MORE_EVIDENCE` instead of outputting unsafe code.
+When you trigger a deep deliberation, the server builds a **Verification Matrix** from claims you supply (or that the **host agent** derives and passes to `verify_thoughts`). The MCP server does not run an LLM to extract claims from thought text.
+1. **Registers Claims:** Records factual or architectural assertions with explicit evidence tiers (via `verify_thoughts` / thinking-mode `Test`).
+2. **Evaluates Evidence:** Applies tier rules and triangulation heuristics to each claim.
+3. **Fails Closed:** If a critical claim has conflicting sources (`SOURCE_CONFLICT`) or missing data (`DATA_DEFICIT`), governance routes return `GATHER_MORE_EVIDENCE` instead of unsafe conclusions.
+
+**Agent-native protocol:** `expand_thoughts` emits labeled **scaffolds**; the host agent must replace them with substantive nodes via `add_thought_node`. Responses include `next_action` coaching, optional ReAct nodes (`record_reasoning_action` / `record_reasoning_observation`), structural `mcts_select_path`, and cross-session `query_failure_memory`.
 
 ---
 

@@ -75,6 +75,22 @@ wire values for compatibility.
   `resources/templates/list`, and `resources/read` handlers for the public
   ReasonKit resource catalog.
 
+## Agent-native protocol (no server LLM semantics)
+
+The MCP server **orchestrates** reasoning; the **host agent** authors thought content.
+
+| Concern | Mechanism |
+| --- | --- |
+| Authoring | `add_thought_node` (tag `agent-authored`) |
+| Scaffolds | `expand_thoughts` emits labeled templates; `next_action` blocks until replaced |
+| ReAct | `record_reasoning_action` → `record_reasoning_observation` |
+| Coaching | `next_action`, `get_reasoning_coaching`, `graph_authorship` on graph resource |
+| Search path | `mcts_select_path` (structural UCB over scored nodes) |
+| Cross-session | `failure_memory` + `query_failure_memory` |
+| Pipeline | `run_reasonkit_pipeline` stage gates (T7-P01–P10) with `agent_tasks` |
+
+Implementation: `src/agent_protocol.rs`. Provider boundary: `provider_capabilities()` → `semantic_engine: "host_agent"`.
+
 ## Data Model
 
 ## Core entities
@@ -111,7 +127,8 @@ wire values for compatibility.
 ## Analysis Contract
 
 The current server is a deterministic reasoning workspace. It stores and organizes
-reasoning artifacts, but it does not invoke an LLM or retrieval provider for
+reasoning artifacts and returns structural coaching (`next_action`, authorship stats,
+pipeline gates, MCTS path hints). It does not invoke an LLM or retrieval provider for
 semantic expansion, factual verification, synthesis, or calibrated confidence.
 Provider boundaries are explicit and fail closed: if model or retrieval provider
 environment variables are present, the server reports that a boundary is
