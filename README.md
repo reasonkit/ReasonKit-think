@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.95%2B-orange"/>
-  <img alt="MCP" src="https://img.shields.io/badge/MCP-rmcp%201.6-blue"/>
-  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-green"/>
-  <img alt="Status" src="https://img.shields.io/badge/status-v1%20%2B%20v2%20live-purple"/>
+  <img alt="Rust" src="https://badges.reasonkit.sh/static/v1?label=Rust&message=1.95%2B&color=ember&logo=rust"/>
+  <img alt="MCP" src="https://badges.reasonkit.sh/static/v1?label=MCP&message=rmcp&color=teal"/>
+  <img alt="License" src="https://badges.reasonkit.sh/static/v1?label=license&message=Apache%202.0&color=pro"/>
+  <img alt="Status" src="https://badges.reasonkit.sh/static/v1?label=status&message=v1%20%2B%20v2%20live&color=ok"/>
   <a href="https://github.com/reasonkit/reasonkit-think/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/reasonkit/reasonkit-think/actions/workflows/ci.yml/badge.svg"/></a>
 </p>
 
