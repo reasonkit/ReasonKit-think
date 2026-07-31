@@ -10,11 +10,30 @@
 </p>
 
 <p align="center">
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.95%2B-orange"/>
-  <img alt="MCP" src="https://img.shields.io/badge/MCP-rmcp%201.6-blue"/>
-  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-green"/>
-  <img alt="Status" src="https://img.shields.io/badge/status-v1%20%2B%20v2%20live-purple"/>
-  <a href="https://github.com/reasonkit/reasonkit-think/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/reasonkit/reasonkit-think/actions/workflows/ci.yml/badge.svg"/></a>
+  <a href="https://github.com/reasonkit/ReasonKit-think/actions/workflows/ci.yml">
+    <img src="https://badges.reasonkit.sh/github/actions/workflow/status/reasonkit/ReasonKit-think/ci.yml?branch=main&logo=github&label=CI&color=accent" alt="CI Status" />
+  </a>
+  <a href="https://crates.io/crates/reasonkit-think">
+    <img src="https://badges.reasonkit.sh/crates/v/reasonkit-think?logo=rust&color=ok" alt="Crates.io Version" />
+  </a>
+  <a href="https://docs.rs/reasonkit-think">
+    <img src="https://badges.reasonkit.sh/docsrs/reasonkit-think?logo=docs.rs&color=accent" alt="docs.rs" />
+  </a>
+  <a href="https://crates.io/crates/reasonkit-think">
+    <img src="https://badges.reasonkit.sh/crates/d/reasonkit-think?color=signal&logo=rust" alt="Downloads" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://badges.reasonkit.sh/static/v1?label=license&message=Apache%202.0&color=pro" alt="License" />
+  </a>
+  <a href="https://github.com/reasonkit/ReasonKit-think">
+    <img src="https://badges.reasonkit.sh/static/v1?label=status&message=v1%20%2B%20v2%20live&color=lease" alt="Status" />
+  </a>
+  <a href="https://modelcontextprotocol.io">
+    <img src="https://badges.reasonkit.sh/static/v1?label=MCP&message=rmcp%201.6&color=ok&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBmaWxsPSJub25lIiBzdHJva2U9IiNmOWZhZmIiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTIgMnYyME0yIDEyaDIwIi8+PC9zdmc+" alt="MCP" />
+  </a>
+  <a href="https://www.rust-lang.org/">
+    <img src="https://badges.reasonkit.sh/static/v1?label=rust&message=1.95%2B&color=ember&logo=rust" alt="Rust 1.95+" />
+  </a>
 </p>
 
 <p align="center">
