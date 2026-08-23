@@ -48,4 +48,3 @@ confidence: 0.9
   fallback is introduced.
 - New academic paradigms, a hosted service, and a standalone UI are deferred
   until the adoption and governance contracts have evidence.
-
