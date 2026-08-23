@@ -5052,11 +5052,13 @@ impl DeliberationStore {
         }
 
         let mut matrix = session.verification_matrix.clone();
-        for update in updates {
+        for mut update in updates {
             if let Some(existing) = matrix
                 .iter_mut()
                 .find(|entry| normalize_claim_text(&entry.claim) == update.claim)
             {
+                update.critical = existing.critical || update.critical;
+                update.status = evaluate_claim_status(&update.evidence, &policy, update.critical);
                 *existing = update;
             } else {
                 matrix.push(update);
@@ -5181,9 +5183,6 @@ impl DeliberationStore {
         input: RunReasonKitPipelineInput,
     ) -> Result<RunReasonKitPipelineResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
-        if let Some(policy) = input.policy_override {
-            session.verification_policy = policy.normalize();
-        }
         let analysis = heuristic_metadata("reasonkit_pipeline_heuristic", session.frontier.clone());
         let stages = input.stages.unwrap_or_else(|| {
             vec![
@@ -16376,6 +16375,78 @@ mod architecture_contract_tests {
     }
 
     #[test]
+    fn verification_upsert_preserves_criticality_and_rechecks_evidence() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("verification-criticality-monotonic".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Keep critical release claims fail closed".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+
+        store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![VerifyClaimInput {
+                    text: "Release requires approval".to_string(),
+                    critical: true,
+                    evidence: Vec::new(),
+                }]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("initial critical verification");
+
+        let evidence = (1..=3)
+            .map(|index| EvidenceItem {
+                source: format!("secondary-source-{index}"),
+                tier: EvidenceTier::Tier2,
+                independence_group: format!("secondary-group-{index}"),
+                supports: true,
+                contradictory: false,
+                unambiguous: true,
+            })
+            .collect();
+        let updated = store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![VerifyClaimInput {
+                    text: "  Release   requires approval  ".to_string(),
+                    critical: false,
+                    evidence,
+                }]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("same-claim verification upsert");
+
+        assert_eq!(updated.verification_matrix.len(), 1);
+        let entry = &updated.verification_matrix[0];
+        assert!(entry.critical, "criticality must be monotonic");
+        assert!(matches!(entry.status, VerificationStatus::DataDeficit));
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id,
+                method: None,
+                policy_override: None,
+            })
+            .expect("consensus returns a policy-blocked result");
+        assert!(consensus.policy_blocked);
+        assert!(matches!(
+            consensus.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+    }
+
+    #[test]
     fn conflicting_assumption_criticality_cannot_bypass_governance() {
         let mut store = DeliberationStore::new(64);
         let started = store.start(StartDeliberationInput {
@@ -16721,6 +16792,86 @@ mod architecture_contract_tests {
             .expect_err("unknown stage must fail closed");
         let envelope = ErrorEnvelope::from_store_error(error);
         assert_eq!(envelope.code, "invalid_input");
+    }
+
+    #[test]
+    fn rejected_pipeline_call_leaves_session_unchanged() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("rejected-pipeline-transaction".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Reject invalid pipeline requests atomically".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+        let before = serde_json::to_value(
+            store
+                .get(&started.deliberation_id)
+                .expect("deliberation session"),
+        )
+        .expect("serialize session before rejected call");
+
+        let error = store
+            .run_pipeline(RunReasonKitPipelineInput {
+                deliberation_id: started.deliberation_id.clone(),
+                stages: Some(vec!["unknown-stage".to_string()]),
+                profile: None,
+                policy_override: Some(verification_policy_from_text("relaxed")),
+            })
+            .expect_err("unknown stage must fail closed");
+        assert!(error.contains("invalid pipeline stage"));
+
+        let after = serde_json::to_value(
+            store
+                .get(&started.deliberation_id)
+                .expect("deliberation session"),
+        )
+        .expect("serialize session after rejected call");
+        assert_eq!(after, before, "failed calls must not retain partial state");
+    }
+
+    #[test]
+    fn pipeline_policy_override_is_call_scoped() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("pipeline-call-scoped-policy".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Keep session verification policy explicit".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+        let policy_before = serde_json::to_value(
+            &store
+                .get(&started.deliberation_id)
+                .expect("deliberation session")
+                .verification_policy,
+        )
+        .expect("serialize policy before pipeline call");
+
+        store
+            .run_pipeline(RunReasonKitPipelineInput {
+                deliberation_id: started.deliberation_id.clone(),
+                stages: Some(vec!["causal-modeling".to_string()]),
+                profile: None,
+                policy_override: Some(verification_policy_from_text("relaxed")),
+            })
+            .expect("known pipeline stage");
+
+        let policy_after = serde_json::to_value(
+            &store
+                .get(&started.deliberation_id)
+                .expect("deliberation session")
+                .verification_policy,
+        )
+        .expect("serialize policy after pipeline call");
+        assert_eq!(
+            policy_after, policy_before,
+            "pipeline policy overrides must not persist on the session"
+        );
     }
 
     #[test]
