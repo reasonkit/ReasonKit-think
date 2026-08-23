@@ -238,6 +238,66 @@ impl BackendMode {
             _ => BackendMode::Agent,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::External => "external",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAction {
+    ServeStdio,
+    Version,
+    Help,
+    DoctorJson,
+}
+
+const CLI_HELP: &str = "ReasonKit Think MCP — governed reasoning protocols for AI agents
+
+Usage:
+  reasonkit-think-mcp                 Start the MCP stdio server
+  reasonkit-think-mcp doctor --json   Print a machine-readable installation report
+  reasonkit-think-mcp --version       Print the installed version
+  reasonkit-think-mcp --help          Print this help
+
+Environment:
+  REASONKIT_TOOL_PACK=core|standard|full  Advertised tool surface (default: core)
+  BACKEND_MODE=agent|external             Reasoning backend mode (default: agent)";
+
+fn parse_cli_action(args: &[String]) -> Result<CliAction, String> {
+    match args {
+        [] => Ok(CliAction::ServeStdio),
+        [arg] if arg == "--version" || arg == "-V" => Ok(CliAction::Version),
+        [arg] if arg == "--help" || arg == "-h" => Ok(CliAction::Help),
+        [command] if command == "doctor" => Ok(CliAction::DoctorJson),
+        [command, format] if command == "doctor" && format == "--json" => Ok(CliAction::DoctorJson),
+        _ => Err(format!(
+            "unsupported arguments: {}\n\n{CLI_HELP}",
+            args.join(" ")
+        )),
+    }
+}
+
+fn doctor_report(raw_tool_pack: Option<&str>) -> Value {
+    let (tool_pack, warning) = ToolPack::resolve(raw_tool_pack);
+    let warnings = warning.into_iter().collect::<Vec<_>>();
+
+    json!({
+        "schema_version": 1,
+        "status": if warnings.is_empty() { "ok" } else { "warning" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "transport": "stdio",
+        "active_tool_pack": tool_pack.as_str(),
+        "tool_count": tool_pack.members().len(),
+        "semantic_engine": "host_agent",
+        "backend_mode": BackendMode::from_env().as_str(),
+        "retrieval_provider_bound": false,
+        "structured_content": true,
+        "warnings": warnings,
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -19016,8 +19076,79 @@ mod tool_pack_contract_tests {
     }
 }
 
+#[cfg(test)]
+mod cli_contract_tests {
+    use super::*;
+
+    #[test]
+    fn cli_actions_preserve_stdio_default_and_reject_unknown_arguments() {
+        assert_eq!(parse_cli_action(&[]).unwrap(), CliAction::ServeStdio);
+        assert_eq!(
+            parse_cli_action(&["--version".to_string()]).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_cli_action(&["--help".to_string()]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_action(&["doctor".to_string(), "--json".to_string()]).unwrap(),
+            CliAction::DoctorJson
+        );
+        assert!(parse_cli_action(&["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn doctor_report_is_pack_aware_and_exposes_no_secret_values() {
+        let report = doctor_report(Some("standard"));
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(report["transport"], "stdio");
+        assert_eq!(report["active_tool_pack"], "standard");
+        assert_eq!(report["tool_count"], 33);
+        assert_eq!(report["semantic_engine"], "host_agent");
+        assert_eq!(report["retrieval_provider_bound"], false);
+        let rendered = serde_json::to_string(&report).expect("doctor JSON");
+        for forbidden in ["TOKEN", "API_KEY", "BEARER", "password"] {
+            assert!(!rendered.contains(forbidden));
+        }
+
+        let fallback = doctor_report(Some("misspelled"));
+        assert_eq!(fallback["status"], "warning");
+        assert_eq!(fallback["active_tool_pack"], "core");
+        assert_eq!(fallback["tool_count"], 13);
+        assert!(
+            fallback["warnings"][0]
+                .as_str()
+                .expect("warning")
+                .contains("invalid REASONKIT_TOOL_PACK")
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match parse_cli_action(&args).map_err(anyhow::Error::msg)? {
+        CliAction::Version => {
+            println!("reasonkit-think-mcp {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Help => {
+            println!("{CLI_HELP}");
+            return Ok(());
+        }
+        CliAction::DoctorJson => {
+            let configured_pack = std::env::var("REASONKIT_TOOL_PACK").ok();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doctor_report(configured_pack.as_deref()))?
+            );
+            return Ok(());
+        }
+        CliAction::ServeStdio => {}
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
