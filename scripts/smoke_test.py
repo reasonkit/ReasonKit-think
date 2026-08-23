@@ -130,6 +130,13 @@ def main() -> int:
         )
         native_tool_packs = recv(proc)
 
+        think_query_unavailable = call_tool(
+            proc,
+            305,
+            "think_query",
+            {"query": "must not simulate retrieval"},
+        )
+
         # v1 checks
         v1_ok = call_tool(
             proc,
@@ -860,6 +867,7 @@ def main() -> int:
         native_thinking_modes_payload = parse_resource_text(native_thinking_modes)
         native_feature_triage_payload = parse_resource_text(native_feature_triage)
         native_tool_packs_payload = parse_resource_text(native_tool_packs)
+        think_query_unavailable_payload = parse_text_result(think_query_unavailable)
         run_mode_payload = parse_text_result(run_mode)
         feature_router_payload = parse_text_result(feature_router)
         autopilot_map_payload = parse_text_result(autopilot_map)
@@ -877,6 +885,11 @@ def main() -> int:
             and native_tool_packs_payload.get("active") == "full"
             and native_tool_packs_payload.get("default") == "core"
             and native_tool_packs_payload.get("active_tool_count") == 47
+            and think_query_unavailable.get("result", {}).get("isError", False)
+            and think_query_unavailable_payload.get("code")
+            == "experimental_memory_unavailable"
+            and think_query_unavailable.get("result", {}).get("structuredContent")
+            == think_query_unavailable_payload
             and "recommended_sequence" in native_feature_triage_payload
             and "does not read local files" in native_feature_triage_payload.get("critical_boundary", "")
             and not v1_ok.get("result", {}).get("isError", False)
@@ -958,6 +971,7 @@ def main() -> int:
             "native_resources": native_resources,
             "native_thinking_modes_default_tool": native_thinking_modes_payload.get("default_tool"),
             "native_tool_pack": native_tool_packs_payload.get("active"),
+            "think_query_error": think_query_unavailable_payload.get("code"),
             "native_feature_triage_steps": len(native_feature_triage_payload.get("recommended_sequence", [])),
             "providers_active_mode": provider_payload.get("active_mode"),
             "telemetry_graph_depth_max": telemetry_payload.get("graph_depth_max"),

@@ -467,7 +467,6 @@ struct ThinkServer {
     deliberations: Arc<Mutex<DeliberationStore>>,
     failure_memory: Arc<Mutex<HashMap<String, FailureModeRecord>>>,
     session_pattern_notes: Arc<Mutex<Vec<String>>>,
-    hot_memory: Arc<reasonkit_mem::storage::hot::HotMemory>,
     #[allow(dead_code)]
     backend_mode: BackendMode,
     tool_router: ToolRouter<Self>,
@@ -715,10 +714,6 @@ impl ThinkServer {
             "ReasonKit-think protocol mode (no server-side LLM reasoning)"
         );
 
-        let hot_memory = Arc::new(reasonkit_mem::storage::hot::HotMemory::new(
-            reasonkit_mem::storage::hot::HotMemoryConfig::default(),
-        ));
-
         let mut tool_router = Self::tool_router();
         for tool in tool_router.list_all() {
             if !tool_pack.contains(tool.name.as_ref()) {
@@ -742,7 +737,6 @@ impl ThinkServer {
             deliberations: Arc::new(Mutex::new(deliberations_init)),
             failure_memory: Arc::new(Mutex::new(failure_memory_init)),
             session_pattern_notes: Arc::new(Mutex::new(session_pattern_notes_init)),
-            hot_memory,
             backend_mode,
             tool_router,
             tool_pack,
@@ -2538,72 +2532,17 @@ exactly what weights are active after normalization."
     }
 
     #[tool(
-        description = "Perform a blazing fast semantic query using the hot-tier memory cache, integrating BM25 + vector search and RAPTOR expansion without writing to persistent stores."
+        description = "Compatibility-only experimental memory query. No production provider is bound, so this tool fails closed with experimental_memory_unavailable and performs no retrieval."
     )]
-    fn think_query(&self, Parameters(input): Parameters<ThinkQueryInput>) -> CallToolResult {
+    fn think_query(&self, Parameters(_input): Parameters<ThinkQueryInput>) -> CallToolResult {
         let started = std::time::Instant::now();
-        let cache = &self.hot_memory;
-
-        let embedding = input.query_embedding.unwrap_or_else(|| vec![0.0; 1536]);
-        let limit = input.limit.unwrap_or(10);
-        let min_score = input.min_score.unwrap_or(0.0);
-
-        let dense_results = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                cache
-                    .search_similar_with_threshold(&embedding, limit, min_score)
-                    .await
-            })
-        });
-
-        // Initialize fusion engine
-        use reasonkit_mem::retrieval::fusion::{FusionEngine, to_ranked_results};
-        let fusion_engine = FusionEngine::rrf(60);
-        let mut results_map = std::collections::HashMap::new();
-
-        // Add dense results
-        results_map.insert("dense".to_string(), to_ranked_results(dense_results));
-
-        // TODO: In the future, add sparse (BM25) results here:
-        // results_map.insert("sparse".to_string(), to_ranked_results(sparse_results));
-
-        let fused_results = fusion_engine.fuse(results_map).unwrap_or_default();
-
-        let mut final_results = Vec::new();
-        for fused in fused_results.into_iter().take(limit) {
-            if let Some(entry) = cache.peek(&fused.id) {
-                final_results.push(HotMemoryEntryResult {
-                    id: entry.id.to_string(),
-                    content: entry.content,
-                    score: fused.fusion_score,
-                    metadata: entry.metadata,
-                });
-            }
-        }
-
-        let failure_coaching = self
-            .failure_memory
-            .lock()
-            .ok()
-            .map(|mem| {
-                let mut patterns: Vec<_> = mem.values().collect();
-                patterns.sort_by_key(|b| std::cmp::Reverse(b.occurrence_count));
-                patterns
-                    .into_iter()
-                    .take(5)
-                    .map(|p| format!("[{}] {}", p.pattern_id, p.intervention))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
         self.obs
             .record_tool_latency("think_query", started.elapsed());
-        json_tool_success(&ThinkQueryResult {
-            results: final_results,
-            latency_ms: started.elapsed().as_millis(),
-            failure_coaching,
-            semantic_engine: "host_agent".to_string(),
-        })
+        json_tool_error(&ErrorEnvelope::new(
+            "experimental_memory_unavailable",
+            "think_query has no bound production memory provider; no retrieval was performed",
+            false,
+        ))
     }
 }
 
@@ -12506,24 +12445,6 @@ struct ThinkQueryInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-struct HotMemoryEntryResult {
-    id: String,
-    content: String,
-    score: f32,
-    metadata: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-struct ThinkQueryResult {
-    results: Vec<HotMemoryEntryResult>,
-    latency_ms: u128,
-    /// Cross-session failure-mode hints (host agent protocol; not LLM-generated).
-    #[serde(default)]
-    failure_coaching: Vec<String>,
-    semantic_engine: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(transform = vertex_compat_schema)]
 struct RunThinkingModeInput {
     intent: String,
@@ -19126,47 +19047,48 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod reasoning_loop_integration_tests {
     use super::*;
-    use reasonkit_mem::storage::hot::HotMemoryEntry;
     use tokio::runtime::Runtime;
 
     #[test]
-    fn test_reasoning_loop_with_think_query() {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            // Initialize ThinkServer
-            let server = ThinkServer::new(100);
-
-            // 1. Add some entries to the hot cache directly (simulating prior thoughts being encoded)
-            let cache = &server.hot_memory;
-            let entry = HotMemoryEntry::new(
-                uuid::Uuid::new_v4(),
-                "Hot cache is blazing fast".to_string(),
-                vec![0.5; 1536],
-                serde_json::json!({"test": true}),
-            );
-            cache.put(entry.clone()).await.expect("hot cache put");
-
-            // 2. Test the think_query fast-path API
-            let query_input = ThinkQueryInput {
+    fn think_query_fails_closed_without_a_bound_provider() {
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let server = ThinkServer::new_with_tool_pack(100, ToolPack::Full);
+            let query_res = server.think_query(Parameters(ThinkQueryInput {
                 query: "fast cache".to_string(),
                 query_embedding: Some(vec![0.5; 1536]),
                 limit: Some(5),
                 min_score: Some(0.1),
-            };
+            }));
 
-            let query_res = server.think_query(Parameters(query_input));
-            assert_ne!(query_res.is_error, Some(true), "think_query should succeed");
-
-            let value = serde_json::to_value(&query_res).expect("result json");
-            let text = value["content"][0]["text"].as_str().expect("text payload");
-            let json_val = serde_json::from_str::<serde_json::Value>(text).unwrap();
-            let results = json_val.get("results").unwrap().as_array().unwrap();
-            assert!(!results.is_empty(), "Expected results from think_query");
-            let first_result = results[0].as_object().unwrap();
+            assert_eq!(query_res.is_error, Some(true));
+            let value = serde_json::to_value(query_res).expect("result json");
             assert_eq!(
-                first_result.get("content").unwrap().as_str().unwrap(),
-                "Hot cache is blazing fast"
+                value["structuredContent"]["code"],
+                "experimental_memory_unavailable"
             );
+            assert_eq!(value["structuredContent"]["retryable"], false);
+            assert!(
+                value["structuredContent"]["error"]
+                    .as_str()
+                    .expect("error message")
+                    .contains("no retrieval was performed")
+            );
+            let text = value["content"][0]["text"].as_str().expect("text payload");
+            assert_eq!(
+                serde_json::from_str::<Value>(text).expect("text JSON"),
+                value["structuredContent"]
+            );
+
+            let description = server
+                .tool_router
+                .list_all()
+                .into_iter()
+                .find(|tool| tool.name == "think_query")
+                .expect("think_query route")
+                .description
+                .expect("think_query description");
+            assert!(description.contains("unavailable"));
         });
     }
 }

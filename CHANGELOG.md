@@ -10,6 +10,9 @@ All notable changes to ReasonKit Think are documented here.
   tool packs with a full-pack compatibility rollback and pack-aware guidance.
 - Added `reasoning://config/tool-packs` and dual text plus
   `structuredContent` JSON tool responses.
+- Removed the unbound `reasonkit-mem` cache dependency. The full-pack
+  `think_query` compatibility route now fails closed with
+  `experimental_memory_unavailable` instead of simulating empty retrieval.
 - Added `run_thinking_mode` as the recommended user-facing entry point for Auto,
   Quick, Explore, Map, Sketch, and Test workflows.
 - Added native MCP resource discovery/read support for `reasoning://thinking-modes`

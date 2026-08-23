@@ -18,3 +18,7 @@ Use `REASONKIT_TOOL_PACK=full` to restore the complete pre-pack tool surface.
 The resource returns the active/default pack, exact ordered membership of every
 pack, counts, restart requirement, and compatibility rollback instruction. It
 never returns environment values or secrets.
+
+The `full` pack retains the experimental `think_query` name for client contract
+compatibility. Until a production memory ingestion and retrieval provider is
+bound, it returns `experimental_memory_unavailable` and performs no retrieval.

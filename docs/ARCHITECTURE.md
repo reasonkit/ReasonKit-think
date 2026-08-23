@@ -283,6 +283,9 @@ Mandatory checks before `consensus_answer` success:
 
 Tool results use MCP dual-format JSON: the same value is returned as
 `structuredContent` and as a pretty JSON text block for legacy clients.
+The full-pack `think_query` name remains discoverable for compatibility, but
+returns `experimental_memory_unavailable` until a production ingestion and
+retrieval provider is explicitly bound; it never simulates a search.
 
 ## Security Controls
 
