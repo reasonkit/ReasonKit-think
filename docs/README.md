@@ -293,6 +293,10 @@ DATA_DEFICIT or SOURCE_CONFLICT where needed, and tell me whether we can proceed
 Core:
 
 - `ARCHITECTURE.md` - technical architecture, execution model, provider boundary.
+- `MCP_STACK_RESEARCH.md` - primary-source ecosystem findings, product wedge,
+  and the sequenced post-v0.2 opportunity map.
+- `adr/0001-progressive-disclosure-and-governance-integrity.md` - accepted v0.2
+  product and protocol decision.
 
 Primary tools:
 

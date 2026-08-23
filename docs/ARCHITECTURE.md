@@ -211,7 +211,7 @@ sequenceDiagram
   Client->>MCP: run_reasoning_checkpoint / converge_reasoning
   MCP->>Deliberation: gate convergence on assumptions, verification, quality
   Client->>MCP: run_reasonkit_pipeline
-  MCP->>Skills: emit selected heuristic stage markers
+  MCP->>Skills: emit structured stage contracts, gates, blockers, and agent tasks
   Client->>MCP: consensus_answer
   MCP-->>Client: answer + heuristic confidence + route + analysis metadata
 ```
@@ -305,4 +305,5 @@ retrieval provider is explicitly bound; it never simulates a search.
 
 - Keep v1 tools stable and available.
 - New tools are additive; no breaking rename.
-- Documented protocol contract in `docs/research/SOURCES.md` and per-tool docs.
+- Documented protocol and ecosystem decisions in `docs/MCP_STACK_RESEARCH.md`
+  and per-tool docs.

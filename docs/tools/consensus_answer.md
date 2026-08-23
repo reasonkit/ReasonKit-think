@@ -19,7 +19,7 @@ semantic synthesis or calibrated confidence.
   - `require_tier1_unambiguous_for_critical`: boolean
   - `fail_closed_on_critical_unresolved`: boolean
 
-## Output
+## Successful output
 
 - `final_answer`
 - `confidence`
@@ -29,15 +29,25 @@ semantic synthesis or calibrated confidence.
 - `disagreement_report`
 - `analysis`: provenance and limitations for the consensus run
 
+When governance blocks convergence, the MCP tool returns an application error
+with `code: "consensus_blocked"`, the safe route, blocker summary, and a
+recommended next action. That blocker response deliberately omits
+`final_answer`; clients must not present an unapproved candidate answer as a
+decision.
+
 ## Behavior
 
-- Fails closed on unresolved critical verification issues.
-- Requires route decision in governed mode.
-- Returns `policy_blocked = true` when fail-closed policy blocks the consensus result.
+- Fails closed on unresolved critical verification issues or assumptions.
+- Blocks scaffold-only frontiers until the host adds agent-authored reasoning.
+- Blocks when a pipeline stage failed its gate or the latest checkpoint still
+  reports blocking gaps.
+- Requires a route decision in governed mode.
+- A `policy_override` applies only to that call; it does not silently rewrite
+  the session policy.
 - `confidence` is a route heuristic derived from verification status, not a
   model self-rating or historical calibration score.
 
 ## Errors
 
 - No eligible branches
-- Policy gate failure
+- Policy, authorship, pipeline, or checkpoint gate failure

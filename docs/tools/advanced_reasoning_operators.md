@@ -9,6 +9,11 @@ binding supplies real model-backed or retrieval-backed execution.
 - `record_assumption` stores a premise with status, criticality, optional
   evidence, and source node links.
 - `set_assumption_status` updates that premise after evidence is gathered.
+- `critical: true` is authoritative when legacy `critical` and `criticality`
+  fields conflict; callers cannot downgrade a blocker by also sending a lower
+  criticality.
+- A requested `verified` state remains `unresolved` unless the supplied
+  evidence satisfies the active verification policy.
 - Critical/high verifiable assumptions that are not `verified` block
   `consensus_answer`, `converge_reasoning`, and checkpoints under fail-closed
   policy.

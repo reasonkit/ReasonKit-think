@@ -27,4 +27,8 @@ Export the canonical reasoning payload plus a deterministic machine- or human-re
 - explicit heuristic/provider provenance
 - graph metadata; raw node content only when `include_raw_thoughts=true`
 
-Markdown tables escape pipes, line breaks, and HTML-significant characters. Map-derived sections are sorted for stable output. JSON remains the compatibility default, and the canonical `payload`, `audit_id`, and `deliberation_id` fields remain available in both formats.
+Markdown tables escape pipes, line breaks, HTML-significant characters, and
+active Markdown delimiters for links, images, emphasis, code, and strikethrough.
+Map-derived sections are sorted for stable output. JSON remains the
+compatibility default, and the canonical `payload`, `audit_id`, and
+`deliberation_id` fields remain available in both formats.

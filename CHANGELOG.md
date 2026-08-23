@@ -35,7 +35,14 @@ All notable changes to ReasonKit Think are documented here.
 - Preserved verification blockers across repeated verification calls, prevented
   assumptions from self-verifying without evidence, enforced ReAct action and
   observation transitions, and rejected unknown pipeline stages.
+- Made verification criticality monotonic across normalized-claim upserts,
+  made assumption `critical: true` authoritative over conflicting lower
+  criticality, and kept pipeline and consensus policy overrides call-scoped.
+- Blocked consensus for scaffold-only frontiers, failed pipeline gates, and
+  unresolved checkpoint blockers. Blocked MCP responses now use the exact
+  `consensus_blocked` code and omit the candidate final answer.
 - Added deterministic canonical JSON and PR-ready Markdown reasoning audits with
-  consistent artifact IDs and escaped caller-controlled content.
-- Added deterministic protocol, pack, governance, packaging, and planted-failure
-  eval gates for CI and local release checks.
+  consistent artifact IDs and neutralized caller-controlled Markdown content.
+- Added deterministic protocol, pack, eight-check adversarial governance,
+  packaging, Registry, cargo-dist, and dependency-audit gates for CI and local
+  release checks.
