@@ -54,7 +54,8 @@ Prerequisites: Rust 1.95+ and an MCP-compatible host.
 git clone https://github.com/reasonkit/ReasonKit-think.git
 cd ReasonKit-think
 cargo install --locked --path .
-command -v reasonkit-think-mcp
+reasonkit-think-mcp --version
+reasonkit-think-mcp doctor --json
 ```
 
 This source-checkout command is the presently verifiable `0.2.0` release
@@ -68,7 +69,7 @@ cargo install --locked --version 0.2.0 reasonkit-think-mcp
 Do not use an unversioned crates.io install to evaluate this release candidate:
 it currently resolves an older published release. `cargo install` places the
 executable in Cargo's binary directory, normally `~/.cargo/bin`; add that
-directory to `PATH` if `command -v` cannot find it.
+directory to `PATH` if the version check cannot find it.
 
 ### 2. Register the stdio server
 

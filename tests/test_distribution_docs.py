@@ -12,6 +12,53 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class DistributionDocsTests(unittest.TestCase):
+    def test_release_metadata_and_crate_boundary_are_synchronized(self) -> None:
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        registry = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+        package = cargo["package"]
+
+        self.assertEqual(package["version"], "0.2.0")
+        self.assertEqual(package["version"], registry["version"])
+        self.assertNotIn("exclude", package)
+        self.assertEqual(
+            package["include"],
+            [
+                "/src/**",
+                "/Cargo.toml",
+                "/Cargo.lock",
+                "/README.md",
+                "/CHANGELOG.md",
+                "/LICENSE",
+            ],
+        )
+
+    @unittest.skipUnless(shutil.which("cargo"), "cargo is not installed")
+    def test_packaged_file_set_excludes_internal_project_material(self) -> None:
+        result = subprocess.run(
+            ["cargo", "package", "--list", "--allow-dirty", "--locked"],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        allowed_root_files = {
+            ".cargo_vcs_info.json",
+            "CHANGELOG.md",
+            "Cargo.lock",
+            "Cargo.toml",
+            "Cargo.toml.orig",
+            "LICENSE",
+            "README.md",
+        }
+        unexpected = [
+            path
+            for path in result.stdout.splitlines()
+            if path not in allowed_root_files and not path.startswith("src/")
+        ]
+        self.assertEqual(unexpected, [])
+
     def test_readme_has_truthful_path_first_golden_path(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(

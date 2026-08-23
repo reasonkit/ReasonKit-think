@@ -2,8 +2,10 @@
 
 All notable changes to ReasonKit Think are documented here.
 
-## Unreleased
+## Unreleased — 0.2.0 release candidate
 
+- Added explicit `--version`, `--help`, and secret-free `doctor --json`
+  diagnostics without changing the no-argument MCP stdio contract.
 - Upgraded the official Rust MCP SDK from `rmcp` 1.6.0 to 3.1.4 while keeping
   the server stdio-only and extending negotiation checks through MCP 2026-07-28.
 - Added startup-fixed `core` (13, default), `standard` (33), and `full` (47)
@@ -28,3 +30,10 @@ All notable changes to ReasonKit Think are documented here.
   `get_thinking_history` with `deliberation_id`, and boolean-like audit flags.
 - Removed default pseudo-evidence from Auto/autopilot verification; unsupported
   claims remain `DATA_DEFICIT` until caller evidence is supplied.
+- Preserved verification blockers across repeated verification calls, prevented
+  assumptions from self-verifying without evidence, enforced ReAct action and
+  observation transitions, and rejected unknown pipeline stages.
+- Added deterministic canonical JSON and PR-ready Markdown reasoning audits with
+  consistent artifact IDs and escaped caller-controlled content.
+- Added deterministic protocol, pack, governance, packaging, and planted-failure
+  eval gates for CI and local release checks.
