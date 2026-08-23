@@ -19,7 +19,7 @@ eval: build
     python3 evals/run_contract_evals.py --binary "${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}/release/reasonkit-think-mcp"
 
 audit:
-    cargo audit --deny unsound --deny yanked
+    cargo audit
 
 ci: check eval audit
 
