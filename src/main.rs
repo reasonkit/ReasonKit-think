@@ -1035,6 +1035,7 @@ impl ThinkServer {
 
         let audit = store.export_audit(ExportReasoningAuditInput {
             deliberation_id: deliberation_id.clone(),
+            format: AuditFormat::Json,
             include_raw_thoughts: Some(false),
         })?;
         executed_tools.push("export_reasoning_audit".to_string());
@@ -1402,6 +1403,7 @@ impl ThinkServer {
 
                 let audit = store.export_audit(ExportReasoningAuditInput {
                     deliberation_id: deliberation_id.clone(),
+                    format: AuditFormat::Json,
                     include_raw_thoughts: Some(true),
                 })?;
                 executed.push("export_reasoning_audit".to_string());
@@ -2232,7 +2234,9 @@ exactly what weights are active after normalization."
         }
     }
 
-    #[tool(description = "Export a complete reasoning audit artifact for a deliberation.")]
+    #[tool(
+        description = "Export the canonical reasoning audit payload plus a deterministic JSON or Markdown artifact. Raw thought content is omitted unless explicitly requested."
+    )]
     fn export_reasoning_audit(
         &self,
         Parameters(input): Parameters<ExportReasoningAuditInput>,
@@ -5332,10 +5336,20 @@ impl DeliberationStore {
             payload["nodes"] = json!(session.nodes);
         }
 
+        let artifact = match input.format {
+            AuditFormat::Json => render_canonical_json(&payload)?,
+            AuditFormat::Markdown => {
+                render_audit_markdown(&audit_id, session, include_raw, &payload)
+            }
+        };
+
         Ok(ExportReasoningAuditResult {
             deliberation_id: session.deliberation_id.clone(),
             audit_id,
             payload,
+            format: input.format,
+            content_type: input.format.content_type().to_string(),
+            artifact,
         })
     }
 
@@ -7476,6 +7490,272 @@ fn evaluate_claim_status(
 
 fn normalize_claim_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn render_canonical_json(payload: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&canonicalize_json(payload))
+        .map_err(|err| format!("audit JSON rendering failed: {err}"))
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys = map.keys().collect::<Vec<_>>();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize_json(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+fn render_audit_markdown(
+    audit_id: &str,
+    session: &DeliberationSession,
+    include_raw_thoughts: bool,
+    payload: &Value,
+) -> String {
+    let route = session
+        .route_decision
+        .as_ref()
+        .map(audit_label)
+        .unwrap_or_else(|| "not_recorded".to_string());
+    let active_mode = payload
+        .pointer("/provider_capabilities/active_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let semantic_engine = payload
+        .pointer("/provider_capabilities/semantic_engine")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut providers = Vec::new();
+    for analysis in &session.analysis_runs {
+        if let Some(provider) = &analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for entry in &session.verification_matrix {
+        if let Some(provider) = &entry.analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for assumption in session.assumptions.values() {
+        if let Some(provider) = &assumption.analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for stage in &session.stage_findings {
+        if let Some(provider) = &stage.analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for node in session.nodes.values() {
+        if let Some(provider) = &node.provenance.provider {
+            providers.push(provider.clone());
+        }
+    }
+    providers.sort();
+    providers.dedup();
+    let providers = if providers.is_empty() {
+        "none recorded".to_string()
+    } else {
+        providers.join(", ")
+    };
+
+    let mut out = String::from("# Reasoning Audit\n\n");
+    out.push_str("## Audit metadata\n\n");
+    out.push_str("| Field | Value |\n| --- | --- |\n");
+    push_markdown_row(&mut out, &["Audit ID", audit_id]);
+    push_markdown_row(&mut out, &["Deliberation ID", &session.deliberation_id]);
+    push_markdown_row(&mut out, &["Session", &session.session_id]);
+    push_markdown_row(&mut out, &["Mode", &audit_label(&session.mode)]);
+    push_markdown_row(&mut out, &["Profile", &audit_label(&session.profile)]);
+    push_markdown_row(&mut out, &["Goal", &session.goal]);
+    push_markdown_row(&mut out, &["Route decision", &route]);
+
+    out.push_str("\n## Provenance and provider boundaries\n\n");
+    if active_mode == "heuristic" {
+        out.push_str(
+            "> **HEURISTIC OUTPUT:** ReasonKit supplied deterministic structural analysis; no model-backed semantic verification is implied.\n\n",
+        );
+    } else {
+        out.push_str("> **PROVIDER-BACKED OUTPUT:** Review the provider metadata below.\n\n");
+    }
+    out.push_str("| Field | Value |\n| --- | --- |\n");
+    push_markdown_row(&mut out, &["Active analysis mode", active_mode]);
+    push_markdown_row(&mut out, &["Semantic engine", semantic_engine]);
+    push_markdown_row(&mut out, &["Recorded providers", &providers]);
+    push_markdown_row(
+        &mut out,
+        &[
+            "Boundary",
+            "Model- and retrieval-backed claims remain fail-closed unless a real provider binding is active; canonical provider details remain in payload.provider_capabilities.",
+        ],
+    );
+
+    out.push_str("\n## Verification matrix\n\n");
+    out.push_str("| Claim | Critical | Status | Evidence sources |\n| --- | --- | --- | --- |\n");
+    let mut verification = session.verification_matrix.iter().collect::<Vec<_>>();
+    verification.sort_by(|left, right| left.claim.cmp(&right.claim));
+    if verification.is_empty() {
+        push_markdown_row(&mut out, &["none", "no", "not_recorded", "none"]);
+    } else {
+        for entry in verification {
+            let mut sources = entry
+                .evidence
+                .iter()
+                .map(|evidence| format!("{} ({})", evidence.source, audit_label(&evidence.tier)))
+                .collect::<Vec<_>>();
+            sources.sort();
+            sources.dedup();
+            let sources = if sources.is_empty() {
+                "none".to_string()
+            } else {
+                sources.join(", ")
+            };
+            push_markdown_row(
+                &mut out,
+                &[
+                    &entry.claim,
+                    if entry.critical { "yes" } else { "no" },
+                    &audit_label(&entry.status),
+                    &sources,
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Assumptions\n\n");
+    out.push_str("| ID | Assumption | Status | Criticality |\n| --- | --- | --- | --- |\n");
+    let mut assumptions = session.assumptions.values().collect::<Vec<_>>();
+    assumptions.sort_by(|left, right| left.assumption_id.cmp(&right.assumption_id));
+    if assumptions.is_empty() {
+        push_markdown_row(&mut out, &["none", "none", "not_recorded", "none"]);
+    } else {
+        for assumption in assumptions {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &assumption.assumption_id,
+                    &assumption.text,
+                    &audit_label(&assumption.status),
+                    &audit_label(&assumption.criticality),
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Quality checkpoints\n\n");
+    out.push_str("| ID | Label | Route | Blocking gaps |\n| --- | --- | --- | --- |\n");
+    let mut checkpoints = session.checkpoints.iter().collect::<Vec<_>>();
+    checkpoints.sort_by(|left, right| left.checkpoint_id.cmp(&right.checkpoint_id));
+    if checkpoints.is_empty() {
+        push_markdown_row(&mut out, &["none", "none", "not_recorded", "none"]);
+    } else {
+        for checkpoint in checkpoints {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &checkpoint.checkpoint_id,
+                    &checkpoint.label,
+                    &audit_label(&checkpoint.route_decision),
+                    &sorted_markdown_values(&checkpoint.blocking_gaps),
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Pipeline gates\n\n");
+    out.push_str("| Stage | Gate | Blockers |\n| --- | --- | --- |\n");
+    let mut stages = session.stage_findings.iter().collect::<Vec<_>>();
+    stages.sort_by(|left, right| left.stage.cmp(&right.stage));
+    if stages.is_empty() {
+        push_markdown_row(&mut out, &["none", "not_recorded", "none"]);
+    } else {
+        for stage in stages {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &stage.stage,
+                    if stage.gate_passed {
+                        "passed"
+                    } else {
+                        "blocked"
+                    },
+                    &sorted_markdown_values(&stage.gate_blockers),
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Raw thoughts\n\n");
+    if include_raw_thoughts {
+        out.push_str("| Node ID | Branch | Provider | Content |\n| --- | --- | --- | --- |\n");
+        let mut nodes = session.nodes.values().collect::<Vec<_>>();
+        nodes.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+        for node in nodes {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &node.node_id,
+                    node.branch_id.as_deref().unwrap_or("none"),
+                    node.provenance.provider.as_deref().unwrap_or("none"),
+                    &node.content,
+                ],
+            );
+        }
+    } else {
+        out.push_str(
+            "Raw node content omitted. Re-export with `include_raw_thoughts=true` only when disclosure is appropriate.\n",
+        );
+    }
+
+    out
+}
+
+fn audit_label<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn sorted_markdown_values(values: &[String]) -> String {
+    if values.is_empty() {
+        return "none".to_string();
+    }
+    let mut values = values.to_vec();
+    values.sort();
+    values.dedup();
+    values.join("\n")
+}
+
+fn push_markdown_row(out: &mut String, cells: &[&str]) {
+    out.push_str("| ");
+    out.push_str(
+        &cells
+            .iter()
+            .map(|cell| markdown_table_cell(cell))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n");
+}
+
+fn markdown_table_cell(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\\', "\\\\")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "\\|")
+        .replace('\n', "<br>")
 }
 
 fn has_any_ci<S: AsRef<str>>(text: &str, needles: &[S]) -> bool {
@@ -14441,10 +14721,30 @@ struct RunReasonKitPipelineResult {
     analysis: AnalysisMetadata,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline)]
+#[serde(rename_all = "lowercase")]
+enum AuditFormat {
+    #[default]
+    Json,
+    Markdown,
+}
+
+impl AuditFormat {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Markdown => "text/markdown; charset=utf-8",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(transform = vertex_compat_schema)]
 struct ExportReasoningAuditInput {
     deliberation_id: String,
+    #[serde(default)]
+    format: AuditFormat,
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_opt_bool")]
     include_raw_thoughts: Option<bool>,
@@ -14576,6 +14876,9 @@ struct ExportReasoningAuditResult {
     deliberation_id: String,
     audit_id: String,
     payload: Value,
+    format: AuditFormat,
+    content_type: String,
+    artifact: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -15223,6 +15526,7 @@ mod input_compatibility_tests {
         }))
         .expect("audit export should accept boolean-like strings");
         assert_eq!(audit.include_raw_thoughts, Some(true));
+        assert_eq!(audit.format, AuditFormat::Json);
 
         let sot_elaboration: RunSkeletonElaborationInput = serde_json::from_value(json!({
             "deliberation_id": "delib-test",
@@ -15743,6 +16047,161 @@ mod architecture_contract_tests {
         }
     }
 
+    fn seeded_audit_store() -> (DeliberationStore, String) {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("audit-session".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Review | release\nwithout <unsafe> claims".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+        let analysis = AnalysisMetadata {
+            mode: AnalysisMode::Heuristic,
+            method: "audit_fixture".to_string(),
+            provider: Some("reasonkit-think/heuristic".to_string()),
+            model: None,
+            generated_at: "2026-08-23T00:00:00Z".to_string(),
+            source_node_ids: Vec::new(),
+            limitations: heuristic_limitations(),
+        };
+        let session = store
+            .deliberations
+            .get_mut(&started.deliberation_id)
+            .expect("audit fixture session");
+        session.route_decision = Some(RouteDecision::GatherMoreEvidence);
+        session.verification_matrix = vec![
+            VerificationEntry {
+                claim: "Zeta claim".to_string(),
+                critical: false,
+                status: VerificationStatus::DataDeficit,
+                evidence: vec![EvidenceItem {
+                    source: "z-source".to_string(),
+                    tier: EvidenceTier::Tier2,
+                    independence_group: "z".to_string(),
+                    supports: true,
+                    contradictory: false,
+                    unambiguous: false,
+                }],
+                notes: "needs another source".to_string(),
+                analysis: analysis.clone(),
+            },
+            VerificationEntry {
+                claim: "Alpha | claim\nnext <tag>".to_string(),
+                critical: true,
+                status: VerificationStatus::Verified,
+                evidence: vec![
+                    qualifying_tier1_evidence("z-source"),
+                    qualifying_tier1_evidence("a|source"),
+                ],
+                notes: "verified".to_string(),
+                analysis: analysis.clone(),
+            },
+        ];
+        for (id, text, status, criticality) in [
+            (
+                "assumption-z",
+                "Zeta assumption",
+                AssumptionStatus::Proposed,
+                AssumptionCriticality::Low,
+            ),
+            (
+                "assumption-a",
+                "Alpha | assumption\nwith <tag>",
+                AssumptionStatus::Unresolved,
+                AssumptionCriticality::Critical,
+            ),
+        ] {
+            session.assumptions.insert(
+                id.to_string(),
+                AssumptionRecord {
+                    assumption_id: id.to_string(),
+                    text: text.to_string(),
+                    confidence: None,
+                    criticality,
+                    status,
+                    verifiable: true,
+                    depends_on: Vec::new(),
+                    invalidates: Vec::new(),
+                    source_node_ids: Vec::new(),
+                    evidence: Vec::new(),
+                    created_at: "2026-08-23T00:00:00Z".to_string(),
+                    updated_at: "2026-08-23T00:00:00Z".to_string(),
+                    notes: None,
+                    analysis: analysis.clone(),
+                },
+            );
+        }
+        session.checkpoints = vec![
+            QualityCheckpoint {
+                checkpoint_id: "checkpoint-z".to_string(),
+                label: "Zeta checkpoint".to_string(),
+                created_at: "2026-08-23T00:00:00Z".to_string(),
+                quality_score: 0.4,
+                quality_tier: QualityTier::Poor,
+                route_decision: RouteDecision::GatherMoreEvidence,
+                blocking_gaps: vec!["z checkpoint blocker".to_string()],
+                recommended_tools: vec!["verify_thoughts".to_string()],
+            },
+            QualityCheckpoint {
+                checkpoint_id: "checkpoint-a".to_string(),
+                label: "Alpha | checkpoint".to_string(),
+                created_at: "2026-08-23T00:00:00Z".to_string(),
+                quality_score: 0.5,
+                quality_tier: QualityTier::Adequate,
+                route_decision: RouteDecision::DeferToHuman,
+                blocking_gaps: vec!["a | checkpoint blocker".to_string()],
+                recommended_tools: vec!["consensus_answer".to_string()],
+            },
+        ];
+        session.stage_findings = vec![
+            StageFinding {
+                stage: "z-stage".to_string(),
+                finding: "z finding".to_string(),
+                confidence: 0.4,
+                confidence_basis: "fixture".to_string(),
+                structured: json!({}),
+                gate_passed: false,
+                gate_blockers: vec!["z pipeline blocker".to_string()],
+                agent_tasks: Vec::new(),
+                analysis: analysis.clone(),
+            },
+            StageFinding {
+                stage: "a-stage".to_string(),
+                finding: "a finding".to_string(),
+                confidence: 0.7,
+                confidence_basis: "fixture".to_string(),
+                structured: json!({}),
+                gate_passed: false,
+                gate_blockers: vec!["a | pipeline blocker".to_string()],
+                agent_tasks: Vec::new(),
+                analysis: analysis.clone(),
+            },
+        ];
+        for (id, content) in [
+            ("node-z", "RAW_ZETA_NODE_CONTENT"),
+            (
+                "node-a",
+                "RAW_ALPHA_NODE_CONTENT | line\n<script>alert(1)</script>",
+            ),
+        ] {
+            session.insert_node(DeliberationNode::thought(
+                id.to_string(),
+                Vec::new(),
+                content.to_string(),
+                None,
+                "2026-08-23T00:00:00Z".to_string(),
+                None,
+                vec!["fixture".to_string()],
+                analysis.clone(),
+            ));
+        }
+
+        (store, started.deliberation_id)
+    }
+
     #[test]
     fn heuristic_outputs_are_labeled_with_provenance_and_no_semantic_confidence() {
         let mut store = DeliberationStore::new(64);
@@ -15820,6 +16279,7 @@ mod architecture_contract_tests {
         let audit = store
             .export_audit(ExportReasoningAuditInput {
                 deliberation_id: started.deliberation_id,
+                format: AuditFormat::Json,
                 include_raw_thoughts: Some(true),
             })
             .expect("audit should work");
@@ -16127,12 +16587,135 @@ mod architecture_contract_tests {
         let audit = store
             .export_audit(ExportReasoningAuditInput {
                 deliberation_id: started.deliberation_id,
+                format: AuditFormat::Json,
                 include_raw_thoughts: Some(false),
             })
             .expect("audit export");
         assert_eq!(
             audit.payload["audit_id"].as_str(),
             Some(audit.audit_id.as_str())
+        );
+    }
+
+    #[test]
+    fn audit_export_defaults_to_canonical_json_artifact() {
+        let (store, deliberation_id) = seeded_audit_store();
+        let input: ExportReasoningAuditInput = serde_json::from_value(json!({
+            "deliberation_id": deliberation_id,
+            "include_raw_thoughts": false
+        }))
+        .expect("legacy audit input without format");
+
+        let result = serde_json::to_value(store.export_audit(input).expect("JSON audit"))
+            .expect("serialize audit result");
+        assert_eq!(result["format"], json!("json"));
+        assert_eq!(result["content_type"], json!("application/json"));
+        let artifact = result["artifact"].as_str().expect("JSON artifact");
+        let artifact_payload: Value = serde_json::from_str(artifact).expect("valid JSON artifact");
+        assert_eq!(artifact_payload, result["payload"]);
+        assert_eq!(result["audit_id"], result["payload"]["audit_id"]);
+        assert!(result["payload"].get("nodes").is_none());
+        assert!(result["payload"].get("format").is_none());
+        assert!(result["payload"].get("artifact").is_none());
+    }
+
+    #[test]
+    fn markdown_audit_is_complete_sorted_escaped_and_redacted_by_default() {
+        let (store, deliberation_id) = seeded_audit_store();
+        let input: ExportReasoningAuditInput = serde_json::from_value(json!({
+            "deliberation_id": deliberation_id,
+            "format": "markdown"
+        }))
+        .expect("Markdown audit input");
+
+        let result = serde_json::to_value(store.export_audit(input).expect("Markdown audit"))
+            .expect("serialize audit result");
+        assert_eq!(result["format"], json!("markdown"));
+        assert_eq!(
+            result["content_type"],
+            json!("text/markdown; charset=utf-8")
+        );
+        let artifact = result["artifact"].as_str().expect("Markdown artifact");
+        for required in [
+            "# Reasoning Audit",
+            "audit-session",
+            "reasonkit",
+            "GATHER_MORE_EVIDENCE",
+            "## Verification matrix",
+            "verified",
+            "data_deficit",
+            "z-source",
+            "## Assumptions",
+            "unresolved",
+            "critical",
+            "## Quality checkpoints",
+            "checkpoint blocker",
+            "## Pipeline gates",
+            "pipeline blocker",
+            "HEURISTIC OUTPUT",
+            "reasonkit-think/heuristic",
+            "host_agent",
+            "Raw node content omitted",
+        ] {
+            assert!(
+                artifact.contains(required),
+                "missing `{required}`\n{artifact}"
+            );
+        }
+        assert!(artifact.contains("Alpha \\| claim<br>next &lt;tag&gt;"));
+        assert!(artifact.contains("a\\|source"));
+        assert!(artifact.contains("a \\| checkpoint blocker"));
+        assert!(artifact.contains("a \\| pipeline blocker"));
+        assert!(!artifact.contains("RAW_ALPHA_NODE_CONTENT"));
+        assert!(!artifact.contains("RAW_ZETA_NODE_CONTENT"));
+        assert!(
+            artifact.find("assumption-a").expect("assumption-a")
+                < artifact.find("assumption-z").expect("assumption-z")
+        );
+        assert!(
+            artifact.find("checkpoint-a").expect("checkpoint-a")
+                < artifact.find("checkpoint-z").expect("checkpoint-z")
+        );
+        assert!(
+            artifact.find("a-stage").expect("a-stage") < artifact.find("z-stage").expect("z-stage")
+        );
+        assert!(result["payload"].get("nodes").is_none());
+    }
+
+    #[test]
+    fn markdown_audit_includes_sorted_raw_nodes_only_when_requested() {
+        let (store, deliberation_id) = seeded_audit_store();
+        let input: ExportReasoningAuditInput = serde_json::from_value(json!({
+            "deliberation_id": deliberation_id,
+            "format": "markdown",
+            "include_raw_thoughts": true
+        }))
+        .expect("raw Markdown audit input");
+
+        let result = serde_json::to_value(store.export_audit(input).expect("raw Markdown audit"))
+            .expect("serialize audit result");
+        let artifact = result["artifact"].as_str().expect("Markdown artifact");
+        assert!(result["payload"]["nodes"].is_object());
+        assert!(
+            artifact.contains(
+                "RAW_ALPHA_NODE_CONTENT \\| line<br>&lt;script&gt;alert(1)&lt;/script&gt;"
+            )
+        );
+        assert!(artifact.contains("RAW_ZETA_NODE_CONTENT"));
+        assert!(
+            artifact.find("node-a").expect("node-a") < artifact.find("node-z").expect("node-z")
+        );
+    }
+
+    #[test]
+    fn audit_format_rejects_values_outside_json_and_markdown() {
+        let parsed = serde_json::from_value::<ExportReasoningAuditInput>(json!({
+            "deliberation_id": "delib-test",
+            "format": "html"
+        }));
+        assert!(
+            parsed.is_err(),
+            "unsupported formats must fail input parsing"
         );
     }
 
@@ -16464,6 +17047,7 @@ mod architecture_contract_tests {
         let audit = store
             .export_audit(ExportReasoningAuditInput {
                 deliberation_id: started.deliberation_id,
+                format: AuditFormat::Json,
                 include_raw_thoughts: Some(false),
             })
             .expect("audit");
