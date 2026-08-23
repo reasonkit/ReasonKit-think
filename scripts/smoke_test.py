@@ -49,7 +49,7 @@ def main() -> int:
         json.loads(example.read_text())
 
     env = os.environ.copy()
-    env["CARGO_TARGET_DIR"] = str(root / "target")
+    env.setdefault("CARGO_TARGET_DIR", str(root / "target"))
     # The comprehensive smoke exercises every compatibility route. The product
     # default is the 13-tool core; full is the explicit 47-tool rollback pack.
     env["REASONKIT_TOOL_PACK"] = "full"
@@ -317,7 +317,7 @@ def main() -> int:
             {"deliberation_id": harden_id},
         )
         harden_frontier = parse_text_result(harden_boot)["payload"]["frontier"]
-        call_tool(
+        harden_expand = call_tool(
             proc,
             21,
             "expand_thoughts",
@@ -327,6 +327,7 @@ def main() -> int:
                 "count": 1,
             },
         )
+        harden_scaffold_id = parse_text_result(harden_expand)["created_nodes"][0]["node_id"]
         harden_verify = call_tool(
             proc,
             22,
@@ -372,9 +373,41 @@ def main() -> int:
                 },
             },
         )
-        harden_consensus_relaxed = call_tool(
+        harden_action_spoof = call_tool(
+            proc,
+            250,
+            "record_reasoning_action",
+            {
+                "deliberation_id": harden_id,
+                "tool_name": "rg",
+                "parameters": {"pattern": "release"},
+                "tags": ["agent-authored"],
+                "add_to_frontier": True,
+            },
+        )
+        harden_scaffold_consensus = call_tool(
             proc,
             25,
+            "consensus_answer",
+            {"deliberation_id": harden_id},
+        )
+        harden_agent_node = call_tool(
+            proc,
+            251,
+            "add_thought_node",
+            {
+                "deliberation_id": harden_id,
+                "content": "Agent-authored assessment accepts the residual claim risk under the explicitly relaxed policy.",
+                "parent_node_id": harden_scaffold_id,
+                "edge_kind": "refines",
+                "edge_note": "replace scaffold with host-authored assessment",
+                "tags": ["smoke", "governance-authorship"],
+                "add_to_frontier": True,
+            },
+        )
+        harden_consensus_relaxed = call_tool(
+            proc,
+            252,
             "consensus_answer",
             {"deliberation_id": harden_id},
         )
@@ -838,6 +871,9 @@ def main() -> int:
         export_payload = parse_text_result(exported)
         graph_history_payload = parse_text_result(graph_history)
         harden_verify_payload = parse_text_result(harden_verify)
+        harden_action_spoof_payload = parse_text_result(harden_action_spoof)
+        harden_scaffold_consensus_payload = parse_text_result(harden_scaffold_consensus)
+        harden_consensus_relaxed_payload = parse_text_result(harden_consensus_relaxed)
         refined_got_payload = parse_text_result(refined_got)
         resource_list_payload = parse_text_result(resources_list)
         provider_payload = parse_text_result(providers_resource)
@@ -959,8 +995,17 @@ def main() -> int:
             and harden_verify_payload["claim_status_summary"]["data_deficit"] >= 1
             and harden_consensus.get("result", {}).get("isError", False)
             and not harden_policy_set.get("result", {}).get("isError", False)
+            and harden_action_spoof.get("result", {}).get("isError", False)
+            and harden_action_spoof_payload.get("code") == "invalid_input"
+            and harden_scaffold_consensus.get("result", {}).get("isError", False)
+            and harden_scaffold_consensus_payload.get("code") == "consensus_blocked"
+            and "final_answer" not in harden_scaffold_consensus_payload
+            and not harden_agent_node.get("result", {}).get("isError", False)
             and not alias_set.get("result", {}).get("isError", False)
             and not harden_consensus_relaxed.get("result", {}).get("isError", False)
+            and "Agent-authored assessment" in harden_consensus_relaxed_payload["final_answer"]
+            and "SCAFFOLD" not in harden_consensus_relaxed_payload["final_answer"]
+            and "hard fail check" not in harden_consensus_relaxed_payload["final_answer"]
             and "aliases" in parse_text_result(aliases_resource)
         )
 
@@ -990,9 +1035,21 @@ def main() -> int:
             "harden_data_deficit": harden_verify_payload["claim_status_summary"]["data_deficit"],
             "harden_consensus_error": harden_consensus.get("result", {}).get("isError"),
             "harden_policy_set": not harden_policy_set.get("result", {}).get("isError", False),
+            "harden_action_spoof_error": harden_action_spoof.get("result", {}).get(
+                "isError"
+            ),
+            "harden_scaffold_consensus_error": harden_scaffold_consensus.get(
+                "result", {}
+            ).get("isError"),
+            "harden_agent_node": not harden_agent_node.get("result", {}).get("isError", False),
             "aliases_set": not alias_set.get("result", {}).get("isError", False),
             "harden_relaxed_consensus_error": harden_consensus_relaxed.get("result", {}).get("isError"),
-            "harden_relaxed_consensus_payload": harden_consensus_relaxed.get("result", {}),
+            "harden_relaxed_consensus_route": harden_consensus_relaxed_payload.get(
+                "route_decision"
+            ),
+            "harden_relaxed_consensus_answer": harden_consensus_relaxed_payload.get(
+                "final_answer"
+            ),
             "sot_phase_id": sot_phase_id,
             "sot_elaboration_status": sot_elaboration_payload.get("status"),
             "sot_router_tools": sot_router_payload.get("tool_plan"),

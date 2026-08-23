@@ -5116,14 +5116,18 @@ impl DeliberationStore {
             .policy_override
             .unwrap_or_else(|| session.verification_policy.clone())
             .normalize();
-        let analysis = heuristic_metadata("consensus_route_heuristic", session.frontier.clone());
-
         let mut ranked = session
             .frontier
             .iter()
             .filter_map(|id| session.nodes.get(id))
             .cloned()
             .collect::<Vec<_>>();
+        let frontier_has_agent_authored = ranked
+            .iter()
+            .any(|node| is_agent_authored(&deliberation_node_view(node)));
+        if frontier_has_agent_authored {
+            ranked.retain(|node| is_agent_authored(&deliberation_node_view(node)));
+        }
         ranked.sort_by(|a, b| {
             b.score
                 .unwrap_or(0.0)
@@ -5135,6 +5139,10 @@ impl DeliberationStore {
         if top.is_empty() {
             return Err("no frontier nodes available for consensus".to_string());
         }
+        let analysis = heuristic_metadata(
+            "consensus_route_heuristic",
+            top.iter().map(|node| node.node_id.clone()).collect(),
+        );
 
         let final_answer = top
             .iter()
@@ -5153,9 +5161,7 @@ impl DeliberationStore {
             .any(|e| e.critical && !matches!(e.status, VerificationStatus::Verified));
         let blocking_assumptions = blocking_assumption_ids(session);
         let assumption_blocked = !blocking_assumptions.is_empty();
-        let authorship = session_authorship(session);
-        let authorship_blocked = authorship.frontier_scaffold_only
-            || (authorship.scaffold_nodes > 0 && authorship.agent_authored == 0);
+        let authorship_blocked = !frontier_has_agent_authored;
         let pipeline_blocked = session
             .stage_findings
             .iter()
@@ -5665,6 +5671,15 @@ impl DeliberationStore {
         &mut self,
         input: RecordReasoningActionInput,
     ) -> Result<RecordReasoningActionResult, String> {
+        if input
+            .tags
+            .as_ref()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == "agent-authored"))
+        {
+            return Err(
+                "invalid action tag: `agent-authored` is reserved for add_thought_node".to_string(),
+            );
+        }
         let session = self.get_mut(&input.deliberation_id)?;
         if session.nodes.len() >= session.limits.max_nodes as usize {
             return Err("capacity limit reached: max_nodes exceeded".to_string());
@@ -13283,6 +13298,7 @@ fn deliberation_node_view(node: &DeliberationNode) -> NodeView {
         score: node.score,
         branch_id: node.branch_id.clone(),
         node_type: node.node_type.clone(),
+        agent_authored_provenance: matches!(node.provenance.mode, AnalysisMode::AgentAuthored),
     }
 }
 
@@ -16596,6 +16612,92 @@ mod architecture_contract_tests {
     }
 
     #[test]
+    fn consensus_requires_an_authored_frontier_and_never_promotes_scaffolds() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("authored-consensus-candidates".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Return only host-authored decision content".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let root_only = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: None,
+            })
+            .expect("root-only consensus returns a blocked route");
+        assert!(root_only.policy_blocked);
+
+        let spoof_error = store
+            .record_reasoning_action(RecordReasoningActionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                tool_name: "rg".to_string(),
+                parameters: Some(json!({"pattern": "release"})),
+                parent_node_id: None,
+                status: Some("planned".to_string()),
+                branch_id: None,
+                tags: Some(vec!["agent-authored".to_string()]),
+                add_to_frontier: Some(true),
+            })
+            .expect_err("agent-authored is a reserved action tag");
+        assert!(spoof_error.contains("agent-authored"));
+        let action_spoof = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: None,
+            })
+            .expect("rejected action-tag spoof leaves a blocked root-only route");
+        assert!(action_spoof.policy_blocked);
+
+        let root = store
+            .get(&started.deliberation_id)
+            .and_then(|session| session.frontier.first())
+            .cloned()
+            .expect("root");
+        let expanded = store
+            .expand(ExpandThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                from_node_ids: vec![root],
+                strategy: Some(ExpandStrategy::Diverse),
+                count: Some(1),
+            })
+            .expect("scaffold expansion");
+        let scaffold_id = expanded.created_nodes[0].node_id.clone();
+        let authored = store
+            .add_thought_node(AddThoughtNodeInput {
+                deliberation_id: started.deliberation_id.clone(),
+                content: "Ship only after the signed release evidence is attached.".to_string(),
+                parent_node_id: Some(scaffold_id),
+                edge_kind: Some(GraphEdgeKind::Refines),
+                edge_note: Some("host-authored replacement".to_string()),
+                tags: None,
+                branch_id: None,
+                add_to_frontier: Some(true),
+            })
+            .expect("agent-authored frontier node");
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id,
+                method: None,
+                policy_override: None,
+            })
+            .expect("authored consensus");
+        assert!(!consensus.policy_blocked);
+        assert!(consensus.final_answer.contains("signed release evidence"));
+        assert!(!consensus.final_answer.contains("SCAFFOLD"));
+        assert!(!consensus.final_answer.contains("Hypothesis:"));
+        assert!(!consensus.final_answer.contains("Return only host-authored"));
+        assert_eq!(consensus.analysis.source_node_ids, vec![authored.node_id]);
+    }
+
+    #[test]
     fn markdown_table_cells_neutralize_active_markdown() {
         let escaped = markdown_table_cell(
             "![pixel](https://attacker.invalid/audit.png) [click](https://attacker.invalid) `code` *bold* _under_",
@@ -17508,6 +17610,21 @@ mod architecture_contract_tests {
             })
             .expect("resolve assumption with evidence");
         assert!(updated.blocking_assumption_ids.is_empty());
+
+        store
+            .add_thought_node(AddThoughtNodeInput {
+                deliberation_id: started.deliberation_id.clone(),
+                content:
+                    "Proceed because the official dependency check resolved the critical premise."
+                        .to_string(),
+                parent_node_id: Some(root),
+                edge_kind: Some(GraphEdgeKind::Supports),
+                edge_note: Some("evidence-backed host conclusion".to_string()),
+                tags: None,
+                branch_id: None,
+                add_to_frontier: Some(true),
+            })
+            .expect("add evidence-backed host conclusion");
 
         let unblocked = store
             .consensus(ConsensusAnswerInput {

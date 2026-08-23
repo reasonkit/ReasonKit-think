@@ -38,9 +38,12 @@ All notable changes to ReasonKit Think are documented here.
 - Made verification criticality monotonic across normalized-claim upserts,
   made assumption `critical: true` authoritative over conflicting lower
   criticality, and kept pipeline and consensus policy overrides call-scoped.
-- Blocked consensus for scaffold-only frontiers, failed pipeline gates, and
-  unresolved checkpoint blockers. Blocked MCP responses now use the exact
-  `consensus_blocked` code and omit the candidate final answer.
+- Required an agent-authored frontier for consensus, excluded heuristic
+  scaffold/root nodes from allowed answers, and blocked failed pipeline gates
+  and unresolved checkpoints. Authorship is provenance- and node-type-backed;
+  reserved-tag spoofing is rejected, and answer provenance lists only selected
+  candidates. Blocked MCP responses use the exact `consensus_blocked` code and
+  omit the candidate final answer.
 - Added deterministic canonical JSON and PR-ready Markdown reasoning audits with
   consistent artifact IDs and neutralized caller-controlled Markdown content.
 - Added deterministic protocol, pack, eight-check adversarial governance,

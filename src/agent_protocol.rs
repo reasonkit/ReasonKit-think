@@ -20,6 +20,7 @@ pub struct NodeView {
     pub score: Option<f64>,
     pub branch_id: Option<String>,
     pub node_type: ThoughtNodeType,
+    pub agent_authored_provenance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
@@ -134,7 +135,9 @@ const SCAFFOLD_TAGS: &[&str] = &[
 ];
 
 pub fn is_agent_authored(node: &NodeView) -> bool {
-    node.tags.iter().any(|t| t == "agent-authored")
+    matches!(node.node_type, ThoughtNodeType::Thought)
+        && node.agent_authored_provenance
+        && node.tags.iter().any(|t| t == "agent-authored")
 }
 
 pub fn is_scaffold_node(node: &NodeView) -> bool {
@@ -894,6 +897,7 @@ mod tests {
             score: None,
             branch_id: Some("b1".into()),
             node_type: ThoughtNodeType::Thought,
+            agent_authored_provenance: false,
         };
         assert!(is_scaffold_node(&n));
         assert!(!is_agent_authored(&n));

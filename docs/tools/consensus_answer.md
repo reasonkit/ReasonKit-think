@@ -38,7 +38,12 @@ decision.
 ## Behavior
 
 - Fails closed on unresolved critical verification issues or assumptions.
-- Blocks scaffold-only frontiers until the host adds agent-authored reasoning.
+- Requires at least one agent-authored frontier candidate and excludes
+  heuristic scaffold/root nodes from an allowed final answer.
+- Authorship requires a Thought node with server-recorded `agent_authored`
+  provenance; a caller-added tag on an Action or other heuristic node cannot
+  satisfy the gate. Consensus provenance lists only the candidates actually
+  used in the answer.
 - Blocks when a pipeline stage failed its gate or the latest checkpoint still
   reports blocking gaps.
 - Requires a route decision in governed mode.

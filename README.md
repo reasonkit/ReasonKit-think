@@ -104,18 +104,22 @@ See [client-specific setup](docs/clients/) and the reusable
 Ask your host agent:
 
 > Use reasonkit-think Auto mode. Compare the options, state the critical
-> assumptions, attach explicit evidence to risky claims, stop if a critical
-> gap remains, and return the decision plus its audit artifact.
+> assumptions, author the decision nodes, attach explicit evidence to risky
+> claims, stop if a critical gap remains, and return the decision plus its
+> audit artifact.
 
 The complete core path is:
 
 1. `run_thinking_mode` — start in Auto and create the working decision graph.
-2. `verify_thoughts` — submit explicit claims and evidence; missing evidence is
+2. `add_thought_node` — replace or refine a returned scaffold with the host
+   agent's actual analysis. Consensus never promotes a heuristic scaffold or
+   the original goal into a final answer.
+3. `verify_thoughts` — submit explicit claims and evidence; missing evidence is
    `DATA_DEFICIT`, not a guessed success.
-3. `run_reasoning_checkpoint` — evaluate blockers and readiness.
-4. `consensus_answer` — produce a decision only when the configured gates allow
-   it.
-5. `export_reasoning_audit` — return the graph, verification matrix, route, and
+4. `run_reasoning_checkpoint` — evaluate blockers and readiness.
+5. `consensus_answer` — produce a decision only when the configured gates allow
+   it and an agent-authored candidate is on the frontier.
+6. `export_reasoning_audit` — return the graph, verification matrix, route, and
    recorded limitations.
 
 Use `record_assumption` before verification when a premise must remain visible
