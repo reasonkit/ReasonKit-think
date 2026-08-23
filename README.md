@@ -22,6 +22,8 @@
   <a href="https://crates.io/crates/reasonkit-think-mcp">
     <img src="https://badges.reasonkit.sh/crates/d/reasonkit-think-mcp?color=signal&logo=rust" alt="Downloads" />
   </a>
+  <img alt="Rust 1.95+" src="https://badges.reasonkit.sh/static/v1?label=Rust&message=1.95%2B&color=ember&logo=rust" />
+  <img alt="MCP via rmcp" src="https://badges.reasonkit.sh/static/v1?label=MCP&message=rmcp&color=teal" />
   <a href="LICENSE">
     <img src="https://badges.reasonkit.sh/static/v1?label=license&message=Apache%202.0&color=pro" alt="Apache-2.0" />
   </a>
