@@ -1,4 +1,4 @@
-# T2-2E: Rubber Duck Articulation Tool
+# T2-2F: Rubber Duck Articulation Tool
 
 **Tier:** 2 — New Reasoning Paradigms  
 **Priority:** P1 (Highest impact on reasoning quality)  

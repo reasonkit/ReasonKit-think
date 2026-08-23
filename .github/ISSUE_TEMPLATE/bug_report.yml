@@ -1,0 +1,81 @@
+name: Bug report
+description: Report a reproducible defect in the MCP server or its contracts.
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Do not include secrets or undisclosed vulnerabilities. Use SECURITY.md
+        for private security reports.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Include the exact crate version or Git commit.
+      placeholder: 0.2.0 or abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: tool_pack
+    attributes:
+      label: Tool pack
+      options:
+        - core (default, 13 tools)
+        - standard (33 tools)
+        - full (47 tools)
+        - unknown
+    validations:
+      required: true
+  - type: input
+    id: client_protocol
+    attributes:
+      label: Client and negotiated protocol
+      placeholder: Codex CLI; 2025-11-25
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Provide ordered steps and a minimal, redacted request.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+    validations:
+      required: true
+  - type: dropdown
+    id: contract_impact
+    attributes:
+      label: Contract impact
+      options:
+        - Incorrect success or fail-open behavior
+        - Tool discovery or schema mismatch
+        - Persistence or audit mismatch
+        - Startup or transport failure
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted diagnostics
+      description: Include stderr only; remove secrets and personal paths.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Preflight
+      options:
+        - label: I reproduced this on the stated version or commit.
+          required: true
+        - label: I removed secrets and unrelated private data.
+          required: true

@@ -215,6 +215,13 @@ post-publish validation must pass. The cargo-dist file is configuration only;
 this repository intentionally has no active release workflow, tag, or publish
 automation in this tranche.
 
+## Community
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contract checks,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting, and
+[features/README.md](features/README.md) for the machine-checked planning-record
+inventory.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
