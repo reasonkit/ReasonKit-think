@@ -23,7 +23,10 @@ class CiContractTests(unittest.TestCase):
     def test_justfile_exposes_package_registry_and_dist_release_gates(self) -> None:
         source = Path("justfile").read_text(encoding="utf-8")
         self.assertIn("package-check:", source)
-        self.assertIn("cargo package --locked", source)
+        self.assertIn(
+            'CARGO_TARGET_DIR="{{ justfile_directory() }}/target/package-check" cargo package --locked',
+            source,
+        )
         self.assertIn("registry-check:", source)
         self.assertIn("uvx --from check-jsonschema==0.38.0", source)
         self.assertIn(
@@ -40,7 +43,10 @@ class CiContractTests(unittest.TestCase):
 
     def test_ci_enforces_pinned_package_registry_and_dist_checks(self) -> None:
         source = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("run: cargo package --locked", source)
+        self.assertIn(
+            "run: CARGO_TARGET_DIR=target/package-check cargo package --locked",
+            source,
+        )
         self.assertIn(
             "uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
             source,

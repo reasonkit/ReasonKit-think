@@ -32,7 +32,7 @@ jobs:
       - name: Contract unit tests
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
       - name: Package release candidate
-        run: cargo package --locked
+        run: CARGO_TARGET_DIR=target/package-check cargo package --locked
       - name: Validate MCP Registry schema
         run: uvx --from check-jsonschema==0.38.0 check-jsonschema --schemafile https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json server.json
       - name: Install cargo-dist 0.32.0

@@ -22,7 +22,7 @@ audit:
     cargo audit --deny warnings
 
 package-check:
-    cargo package --locked
+    CARGO_TARGET_DIR="{{ justfile_directory() }}/target/package-check" cargo package --locked
 
 registry-check:
     uvx --from check-jsonschema==0.38.0 check-jsonschema --schemafile https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json server.json

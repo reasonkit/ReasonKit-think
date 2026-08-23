@@ -84,6 +84,7 @@ class DistributionDocsTests(unittest.TestCase):
 
         sequence = [
             "run_thinking_mode",
+            "add_thought_node",
             "verify_thoughts",
             "run_reasoning_checkpoint",
             "consensus_answer",
