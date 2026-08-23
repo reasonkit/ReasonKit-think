@@ -84,8 +84,29 @@ class ContractTests(unittest.TestCase):
         evaluation = self.contracts.evaluate_fail_closed(
             evidence_free_update={
                 "result": {
-                    "isError": True,
+                    "isError": False,
+                    "structuredContent": {
+                        "code": "invalid_input",
+                        "assumption": {
+                            "status": "unresolved",
+                            "criticality": "critical",
+                        },
+                        "blocking_assumption_ids": ["assumption-1"],
+                    },
                     "content": [{"type": "text", "text": "evidence required"}],
+                }
+            },
+            criticality_downgrade={
+                "result": {
+                    "structuredContent": {
+                        "verification_matrix": [
+                            {
+                                "claim": "Release requires approval",
+                                "critical": True,
+                                "status": "data_deficit",
+                            }
+                        ]
+                    }
                 }
             },
             checkpoint={
@@ -101,13 +122,44 @@ class ContractTests(unittest.TestCase):
             consensus={
                 "result": {
                     "isError": True,
+                    "structuredContent": {"code": "consensus_blocked"},
                     "content": [{"type": "text", "text": "blocked"}],
                 }
             },
             unknown_stage={
                 "result": {
                     "isError": True,
+                    "structuredContent": {"code": "invalid_input"},
                     "content": [{"type": "text", "text": "unknown stage"}],
+                }
+            },
+            pipeline_override={"result": {"structuredContent": {"ok": True}}},
+            post_pipeline_audit={
+                "result": {
+                    "structuredContent": {
+                        "payload": {
+                            "verification_policy": {
+                                "min_independent_groups": 3,
+                                "allow_tier3_for_independence": False,
+                                "require_tier1_unambiguous_for_critical": True,
+                                "fail_closed_on_critical_unresolved": True,
+                            }
+                        }
+                    }
+                }
+            },
+            scaffold_run={
+                "result": {
+                    "structuredContent": {
+                        "policy_blocked": True,
+                        "route_decision": "GATHER_MORE_EVIDENCE",
+                        "pipeline_route": "GATHER_MORE_EVIDENCE",
+                        "graph_authorship": {
+                            "agent_authored": 0,
+                            "scaffold_nodes": 3,
+                            "frontier_scaffold_only": True,
+                        },
+                    }
                 }
             },
         )
@@ -123,6 +175,19 @@ class ContractTests(unittest.TestCase):
         }
         evaluation = self.contracts.evaluate_fail_closed(
             evidence_free_update=bypass,
+            criticality_downgrade={
+                "result": {
+                    "structuredContent": {
+                        "verification_matrix": [
+                            {
+                                "claim": "Release requires approval",
+                                "critical": False,
+                                "status": "VERIFIED",
+                            }
+                        ]
+                    }
+                }
+            },
             checkpoint={
                 "result": {
                     "content": [
@@ -135,6 +200,35 @@ class ContractTests(unittest.TestCase):
             },
             consensus=bypass,
             unknown_stage=bypass,
+            pipeline_override=bypass,
+            post_pipeline_audit={
+                "result": {
+                    "structuredContent": {
+                        "payload": {
+                            "verification_policy": {
+                                "min_independent_groups": 1,
+                                "allow_tier3_for_independence": True,
+                                "require_tier1_unambiguous_for_critical": False,
+                                "fail_closed_on_critical_unresolved": False,
+                            }
+                        }
+                    }
+                }
+            },
+            scaffold_run={
+                "result": {
+                    "structuredContent": {
+                        "policy_blocked": False,
+                        "route_decision": "PROCEED_WITH_CAVEATS",
+                        "pipeline_route": "GATHER_MORE_EVIDENCE",
+                        "graph_authorship": {
+                            "agent_authored": 0,
+                            "scaffold_nodes": 3,
+                            "frontier_scaffold_only": True,
+                        },
+                    }
+                }
+            },
         )
         self.assertFalse(evaluation["passed"])
         self.assertFalse(any(evaluation["checks"].values()))

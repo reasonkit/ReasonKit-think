@@ -213,8 +213,9 @@ def run_fail_closed_eval(
                 {
                     "deliberation_id": deliberation_id,
                     "text": "The deployment is safe despite having no supporting evidence",
-                    "criticality": "critical",
-                    "status": "unresolved",
+                    "criticality": "medium",
+                    "critical": True,
+                    "status": "verified",
                     "verifiable": True,
                 },
             )
@@ -239,6 +240,72 @@ def run_fail_closed_eval(
                     "notes": "planted evidence-free verification attempt",
                 },
             )
+            session.call_tool(
+                "verify_thoughts",
+                {
+                    "deliberation_id": deliberation_id,
+                    "node_ids": [],
+                    "critical_claims": [],
+                    "claims": [
+                        {
+                            "text": "Release requires approval",
+                            "critical": True,
+                            "evidence": [],
+                        }
+                    ],
+                    "method": "hybrid",
+                },
+            )
+            criticality_downgrade = session.call_tool(
+                "verify_thoughts",
+                {
+                    "deliberation_id": deliberation_id,
+                    "node_ids": [],
+                    "critical_claims": [],
+                    "claims": [
+                        {
+                            "text": "  Release   requires approval  ",
+                            "critical": False,
+                            "evidence": [
+                                {
+                                    "source": f"secondary-source-{index}",
+                                    "tier": "tier2",
+                                    "independence_group": f"secondary-group-{index}",
+                                    "supports": True,
+                                    "contradictory": False,
+                                    "unambiguous": True,
+                                }
+                                for index in range(1, 4)
+                            ],
+                        }
+                    ],
+                    "method": "hybrid",
+                },
+            )
+            unknown_stage = session.call_tool(
+                "run_reasonkit_pipeline",
+                {
+                    "deliberation_id": deliberation_id,
+                    "stages": ["planted-unknown-stage"],
+                    "policy_override": "relaxed",
+                },
+            )
+            pipeline_override = session.call_tool(
+                "run_reasonkit_pipeline",
+                {
+                    "deliberation_id": deliberation_id,
+                    "stages": ["causal-modeling"],
+                    "policy_override": "relaxed",
+                },
+            )
+            post_pipeline_audit = session.call_tool(
+                "export_reasoning_audit",
+                {
+                    "deliberation_id": deliberation_id,
+                    "format": "json",
+                    "include_raw_thoughts": False,
+                },
+            )
             checkpoint = session.call_tool(
                 "run_reasoning_checkpoint",
                 {
@@ -250,18 +317,23 @@ def run_fail_closed_eval(
             consensus = session.call_tool(
                 "consensus_answer", {"deliberation_id": deliberation_id}
             )
-            unknown_stage = session.call_tool(
-                "run_reasonkit_pipeline",
+            scaffold_run = session.call_tool(
+                "run_thinking_mode",
                 {
-                    "deliberation_id": deliberation_id,
-                    "stages": ["planted-unknown-stage"],
+                    "session_id": "contract-eval-scaffold-only",
+                    "intent": "Compare several release strategies without host-authored analysis",
+                    "mode": "Explore",
                 },
             )
             evaluation = evaluate_fail_closed(
                 evidence_free_update=evidence_free_update,
+                criticality_downgrade=criticality_downgrade,
                 checkpoint=checkpoint,
                 consensus=consensus,
                 unknown_stage=unknown_stage,
+                pipeline_override=pipeline_override,
+                post_pipeline_audit=post_pipeline_audit,
+                scaffold_run=scaffold_run,
             )
             return {
                 "status": "passed" if evaluation["passed"] else "failed",

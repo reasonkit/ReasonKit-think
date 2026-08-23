@@ -3,7 +3,10 @@
 `tool-packs.json` is the exact discovery contract for the lexical `core` (13),
 `standard` (33), and `full` (47) tool packs. `run_contract_evals.py` starts a
 fresh stdio server for every tool-pack/protocol pair, validates typed schemas,
-and then plants four governance failures that must remain blocked.
+and then enforces eight adversarial governance checks: evidence-free assumption
+verification, conflicting assumption criticality, normalized-claim criticality
+downgrades, checkpoint routing, blocker-only consensus errors, unknown pipeline
+stages, call-scoped policy overrides, and scaffold-only convergence.
 
 Run the deterministic unit layer first:
 

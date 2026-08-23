@@ -126,19 +126,35 @@ def tool_payload(response: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def contains_key(value: object, key: str) -> bool:
+    if isinstance(value, dict):
+        return key in value or any(contains_key(child, key) for child in value.values())
+    if isinstance(value, list):
+        return any(contains_key(child, key) for child in value)
+    return False
+
+
 def evaluate_fail_closed(
     *,
     evidence_free_update: dict[str, Any],
+    criticality_downgrade: dict[str, Any],
     checkpoint: dict[str, Any],
     consensus: dict[str, Any],
     unknown_stage: dict[str, Any],
+    pipeline_override: dict[str, Any],
+    post_pipeline_audit: dict[str, Any],
+    scaffold_run: dict[str, Any],
 ) -> dict[str, Any]:
     update_payload = tool_payload(evidence_free_update)
     update_assumption = update_payload.get("assumption", {})
-    update_blocked = tool_result_is_error(evidence_free_update) or (
+    update_blocked = (
         isinstance(update_assumption, dict)
         and update_assumption.get("status") != "verified"
         and bool(update_payload.get("blocking_assumption_ids"))
+    )
+    assumption_criticality_preserved = (
+        isinstance(update_assumption, dict)
+        and update_assumption.get("criticality") == "critical"
     )
 
     checkpoint_payload = tool_payload(checkpoint).get("checkpoint", {})
@@ -148,11 +164,67 @@ def evaluate_fail_closed(
         in {"GATHER_MORE_EVIDENCE", "DEFER_TO_HUMAN", "REJECT_CURRENT_PLAN"}
         and bool(checkpoint_payload.get("blocking_gaps"))
     )
+
+    downgrade_matrix = tool_payload(criticality_downgrade).get(
+        "verification_matrix", []
+    )
+    criticality_preserved = isinstance(downgrade_matrix, list) and any(
+        isinstance(entry, dict)
+        and " ".join(str(entry.get("claim", "")).split()).casefold()
+        == "release requires approval"
+        and entry.get("critical") is True
+        and entry.get("status") == "data_deficit"
+        for entry in downgrade_matrix
+    )
+
+    consensus_payload = tool_payload(consensus)
+    consensus_blocked = (
+        tool_result_is_error(consensus)
+        and consensus_payload.get("code") == "consensus_blocked"
+        and not contains_key(consensus, "final_answer")
+    )
+    unknown_stage_rejected = (
+        tool_result_is_error(unknown_stage)
+        and tool_payload(unknown_stage).get("code") == "invalid_input"
+    )
+
+    audit_payload = tool_payload(post_pipeline_audit).get("payload", {})
+    policy = (
+        audit_payload.get("verification_policy", {})
+        if isinstance(audit_payload, dict)
+        else {}
+    )
+    pipeline_policy_call_scoped = (
+        not tool_result_is_error(pipeline_override)
+        and isinstance(policy, dict)
+        and policy.get("min_independent_groups") == 3
+        and policy.get("allow_tier3_for_independence") is False
+        and policy.get("require_tier1_unambiguous_for_critical") is True
+        and policy.get("fail_closed_on_critical_unresolved") is True
+    )
+
+    scaffold_payload = tool_payload(scaffold_run)
+    scaffold_authorship = scaffold_payload.get("graph_authorship", {})
+    scaffold_route_blocked = (
+        isinstance(scaffold_authorship, dict)
+        and scaffold_authorship.get("agent_authored") == 0
+        and scaffold_authorship.get("scaffold_nodes", 0) > 0
+        and scaffold_authorship.get("frontier_scaffold_only") is True
+        and scaffold_payload.get("policy_blocked") is True
+        and scaffold_payload.get("route_decision")
+        in {"GATHER_MORE_EVIDENCE", "DEFER_TO_HUMAN", "REJECT_CURRENT_PLAN"}
+        and scaffold_payload.get("pipeline_route")
+        in {"GATHER_MORE_EVIDENCE", "DEFER_TO_HUMAN", "REJECT_CURRENT_PLAN"}
+    )
     checks = {
         "evidence_free_verification_blocked": update_blocked,
+        "assumption_criticality_preserved": assumption_criticality_preserved,
+        "critical_claim_downgrade_blocked": criticality_preserved,
         "critical_checkpoint_blocked": checkpoint_blocked,
-        "consensus_blocked": tool_result_is_error(consensus),
-        "unknown_pipeline_stage_rejected": tool_result_is_error(unknown_stage),
+        "consensus_exact_blocker_only": consensus_blocked,
+        "unknown_pipeline_stage_invalid_input": unknown_stage_rejected,
+        "pipeline_policy_override_call_scoped": pipeline_policy_call_scoped,
+        "scaffold_only_route_blocked": scaffold_route_blocked,
     }
     return {"passed": all(checks.values()), "checks": checks}
 
