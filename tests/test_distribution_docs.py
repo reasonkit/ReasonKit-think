@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -84,7 +86,26 @@ class DistributionDocsTests(unittest.TestCase):
             self.fail("dist-workspace.toml must exist")
         config = tomllib.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(config["dist"]["cargo-dist-version"], "0.32.0")
-        self.assertEqual(config["dist"]["ci"], "github")
+        self.assertEqual(config["dist"]["ci"], [])
+        self.assertEqual(config["dist"]["hosting"], ["github"])
+        self.assertFalse((ROOT / ".github" / "workflows" / "release.yml").exists())
+
+    @unittest.skipUnless(shutil.which("dist"), "cargo-dist is not installed")
+    def test_cargo_dist_manifest_needs_no_generated_workflow(self) -> None:
+        result = subprocess.run(
+            [
+                "dist",
+                "manifest",
+                "--artifacts=local",
+                "--output-format=json",
+                "--no-local-paths",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((ROOT / ".github" / "workflows" / "release.yml").exists())
 
     def test_python_test_caches_are_ignored_repo_wide(self) -> None:

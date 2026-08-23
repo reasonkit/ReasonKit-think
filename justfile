@@ -21,6 +21,9 @@ eval: build
 audit:
     cargo audit
 
+dist-check:
+    dist manifest --artifacts=local --output-format=json --no-local-paths
+
 ci: check eval audit
 
 fmt:

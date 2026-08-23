@@ -13,6 +13,14 @@ class CiContractTests(unittest.TestCase):
         self.assertIn("    cargo audit\n", source)
         self.assertNotIn("cargo audit --deny", source)
 
+    def test_justfile_exposes_config_only_dist_validation(self) -> None:
+        source = Path("justfile").read_text(encoding="utf-8")
+        self.assertIn("dist-check:", source)
+        self.assertIn(
+            "dist manifest --artifacts=local --output-format=json --no-local-paths",
+            source,
+        )
+
     def test_ci_runs_explicit_rust_python_and_runtime_contract_gates(self) -> None:
         source = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("cargo test", source)
