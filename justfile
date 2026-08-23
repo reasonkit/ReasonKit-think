@@ -8,8 +8,20 @@ build:
 
 check:
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}" cargo fmt --check
-    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}" cargo clippy -- -D warnings
-    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}" cargo test
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}" cargo clippy --all-targets --all-features -- -D warnings
+    just unit
+
+unit:
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}" cargo test --all-targets --all-features
+    python3 -m unittest discover -s tests -p "test_*.py" -v
+
+eval: build
+    python3 evals/run_contract_evals.py --binary "${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}/release/reasonkit-think-mcp"
+
+audit:
+    cargo audit --deny unsound --deny yanked
+
+ci: check eval audit
 
 fmt:
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{justfile_directory()}}/target}" cargo fmt

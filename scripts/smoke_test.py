@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end MCP stdio smoke test for reasonkit-think-mcp (v1 + v2)."""
+"""End-to-end MCP stdio smoke test for the complete full tool pack."""
 
 import json
 import os
@@ -43,11 +43,14 @@ def parse_resource_text(response: dict) -> dict:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
+    contract = json.loads((root / "evals" / "tool-packs.json").read_text())
+    expected_tools = contract["toolPacks"]["full"]
     for example in root.glob("examples/*.json"):
         json.loads(example.read_text())
 
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(root / "target")
+    env["REASONKIT_TOOL_PACK"] = "full"
 
     # Drain neither stderr here; a full `cargo run` build can fill PIPE and deadlock the child.
     proc = subprocess.Popen(
@@ -792,40 +795,6 @@ def main() -> int:
             },
         )
 
-        expected_tools = {
-            "sequentialthinking_tools",
-            "get_thinking_history",
-            "clear_thinking_history",
-            "start_deliberation",
-            "expand_thoughts",
-            "score_thoughts",
-            "prune_thoughts",
-            "start_skeleton_of_thought",
-            "run_skeleton_elaboration",
-            "link_thoughts",
-            "merge_thought_branches",
-            "distill_thought_cluster",
-            "refine_thoughts",
-            "record_assumption",
-            "set_assumption_status",
-            "replay_reasoning_session",
-            "converge_reasoning",
-            "apply_reasoning_pattern",
-            "verify_thoughts",
-            "consensus_answer",
-            "run_reasonkit_pipeline",
-            "run_reasoning_checkpoint",
-            "plan_tool_sequence",
-            "export_memory_snapshot",
-            "export_reasoning_audit",
-            "list_reasoning_resources",
-            "read_reasoning_resource",
-            "set_verification_policy",
-            "set_reasoning_aliases",
-            "reasoning_autopilot",
-            "reasoning_intent_router",
-            "run_thinking_mode",
-        }
         expected_prompts = {
             "sequential-thinking-guidance",
             "tot-planner-guidance",
@@ -883,7 +852,7 @@ def main() -> int:
 
         ok = (
             "result" in initialize
-            and expected_tools.issubset(set(tools))
+            and tools == expected_tools
             and expected_prompts.issubset(set(prompts))
             and "reasoning://thinking-modes" in native_resources
             and "reasoning://workflows/feature-triage" in native_resources
