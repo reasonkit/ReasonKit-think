@@ -10,7 +10,13 @@ import sys
 import time
 from pathlib import Path
 
-PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+PROTOCOL_VERSIONS = (
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+)
 EXPECTED_SERVER_NAME = "reasonkit-think-mcp"
 
 

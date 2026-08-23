@@ -2398,10 +2398,7 @@ impl ThinkServer {
         if let Some(problem) = input.problem {
             lines.push(format!("Problem: {problem}"));
         }
-        GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
-            lines.join("\n"),
-        )])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, lines.join("\n"))])
     }
 
     #[prompt(
@@ -2418,7 +2415,7 @@ impl ThinkServer {
         let text = format!(
             "Plan with explicit branches.\n1) Create 3-5 candidate branches.\n2) Score each on correctness, risk, and evidence.\n3) Prune weak branches but preserve diversity.\n4) Verify critical claims before final answer.\nProblem: {problem}"
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2441,7 +2438,7 @@ impl ThinkServer {
 5) Score, verify critical claims, run a checkpoint, then converge with GoT merge/distill before consensus.\n\
 Problem: {problem}"
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2456,7 +2453,7 @@ Problem: {problem}"
             "Apply these lenses independently then synthesize: Optimist, Pessimist, Systems Thinker, Empiricist, Contrarian, Security Adversary, Simplifier.\nTopic: {}",
             input.problem.unwrap_or_else(|| "General topic".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2471,7 +2468,7 @@ Problem: {problem}"
             "Use Chain-of-Verification: draft -> verification questions -> independent answers -> revised final.\nTarget: {}",
             input.problem.unwrap_or_else(|| "Current draft".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2488,7 +2485,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current answer".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2505,7 +2502,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2522,7 +2519,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2539,7 +2536,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2556,7 +2553,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2580,7 +2577,7 @@ Problem: {problem}"
 6) Final answer must name the winning feature, runner-up, rejected alternatives, exact evidence used, uncertainty, and route decision.\n\
 Do not fabricate feature names, TODO status, effort, dependencies, or implementation claims."
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 }
 
@@ -2633,7 +2630,7 @@ impl ServerHandler for ThinkServer {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<ReadResourceResult, McpError>> + MaybeSendFuture + '_
+    ) -> impl std::future::Future<Output = Result<ReadResourceResponse, McpError>> + MaybeSendFuture + '_
     {
         let uri = request.uri;
         let payload = if uri == "reasoning://telemetry/summary" {
@@ -2677,7 +2674,8 @@ impl ServerHandler for ThinkServer {
         std::future::ready(match result {
             Ok(text) => Ok(ReadResourceResult::new(vec![
                 ResourceContents::text(text, uri).with_mime_type("application/json"),
-            ])),
+            ])
+            .into()),
             Err(err) => Err(McpError::resource_not_found(err, None)),
         })
     }
@@ -9027,12 +9025,12 @@ fn parse_int_env(name: &str, fallback: usize) -> usize {
 
 fn json_tool_success<T: Serialize>(data: &T) -> CallToolResult {
     let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
-    CallToolResult::success(vec![Content::text(text)])
+    CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
 fn json_tool_error<T: Serialize>(data: &T) -> CallToolResult {
     let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
-    CallToolResult::error(vec![Content::text(text)])
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 fn canonical_token(raw: &str) -> String {
@@ -14469,13 +14467,10 @@ fn native_reasoning_resources() -> Vec<Resource> {
     ]
     .into_iter()
     .map(|(uri, name, title, description)| {
-        Annotated::new(
-            RawResource::new(uri, name)
-                .with_title(title)
-                .with_description(description)
-                .with_mime_type("application/json"),
-            None,
-        )
+        Resource::new(uri, name)
+            .with_title(title)
+            .with_description(description)
+            .with_mime_type("application/json")
     })
     .collect()
 }
@@ -14539,13 +14534,10 @@ fn native_reasoning_resource_templates() -> Vec<ResourceTemplate> {
     ]
     .into_iter()
     .map(|(uri_template, name, title, description)| {
-        Annotated::new(
-            RawResourceTemplate::new(uri_template, name)
-                .with_title(title)
-                .with_description(description)
-                .with_mime_type("application/json"),
-            None,
-        )
+        ResourceTemplate::new(uri_template, name)
+            .with_title(title)
+            .with_description(description)
+            .with_mime_type("application/json")
     })
     .collect()
 }
@@ -16988,14 +16980,14 @@ mod thinking_mode_contract_tests {
     fn native_resource_catalog_includes_modes_and_templates() {
         let resources = native_reasoning_resources();
         assert!(resources.iter().any(|resource| {
-            resource.raw.uri == "reasoning://thinking-modes"
-                && resource.raw.mime_type.as_deref() == Some("application/json")
+            resource.uri == "reasoning://thinking-modes"
+                && resource.mime_type.as_deref() == Some("application/json")
         }));
         let templates = native_reasoning_resource_templates();
         assert!(
             templates
                 .iter()
-                .any(|template| template.raw.uri_template == "reasoning://session/{id}/graph")
+                .any(|template| template.uri_template == "reasoning://session/{id}/graph")
         );
     }
 }
