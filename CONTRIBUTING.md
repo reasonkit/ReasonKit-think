@@ -6,7 +6,7 @@ tool surface.
 
 ## Set up
 
-Install Rust 1.95, Python 3, and `just`, then work from a source checkout:
+Install Rust 1.95, Python 3, `uv`, and `just`, then work from a source checkout:
 
 ```sh
 cargo build --locked
@@ -15,10 +15,11 @@ just check
 
 `just check` runs formatting, Clippy, Rust tests, and Python contract tests. Run
 `just eval` for protocol, schema, tool, routing, or governance changes. Run
-`just audit` for dependency changes; known warning debt is tracked in
-[`docs/dependency-audit.md`](docs/dependency-audit.md) and must remain visible.
-If editing `dist-workspace.toml`, install cargo-dist 0.32.0 and run
-`just dist-check`.
+`just audit` for dependency changes; the zero-warning baseline and prior cleanup
+are documented in [`docs/dependency-audit.md`](docs/dependency-audit.md).
+For release-metadata changes, run `just package-check` and `just registry-check`.
+If editing `dist-workspace.toml`, install cargo-dist 0.32.0 with
+`cargo install cargo-dist --version 0.32.0 --locked`, then run `just dist-check`.
 
 ## Make a focused change
 

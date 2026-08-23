@@ -61,6 +61,10 @@ class DistributionDocsTests(unittest.TestCase):
 
     def test_readme_has_truthful_path_first_golden_path(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("## Quick start", readme)
+        self.assertNotIn("Five-minute path", readme)
+        self.assertNotIn("tracked warnings stay visible", readme)
+        self.assertIn("deny vulnerabilities and advisory warnings", readme)
         self.assertIn(
             "mcp-name: io.github.reasonkit/reasonkit-think",
             readme,

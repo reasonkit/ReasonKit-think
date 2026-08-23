@@ -44,7 +44,7 @@ provider boundaries.
 - Crate: <https://crates.io/crates/reasonkit-think-mcp>
 - MCP Registry name: `mcp-name: io.github.reasonkit/reasonkit-think`
 
-## Five-minute path
+## Quick start
 
 ### 1. Install the binary on PATH
 
@@ -194,7 +194,10 @@ packet into ReasonKit Think.
 just check       # formatting, clippy, Rust tests, contract unit tests
 just build       # release binary
 just eval        # exact pack/protocol matrix plus planted fail-closed cases
-just audit       # published vulnerability audit; tracked warnings stay visible
+just audit       # deny vulnerabilities and advisory warnings
+just package-check  # build and verify the publishable crate archive
+just registry-check # validate server.json against the pinned Registry schema
+just dist-check     # validate the workflow-free cargo-dist manifest
 ```
 
 The full-pack end-to-end smoke path is:

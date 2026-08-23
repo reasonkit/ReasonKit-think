@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ PROTOCOL_VERSIONS = (
 )
 EXPECTED_SERVER_NAME = "reasonkit-think-mcp"
 TOOL_PACK_COUNTS = {"core": 13, "standard": 33, "full": 47}
+VERSION_PROBE_TIMEOUT_SECONDS = 3
 
 
 def send(proc: subprocess.Popen[str], payload: dict) -> None:
@@ -188,8 +190,57 @@ def probe_invalid_tool_pack(binary: Path) -> dict:
     }
 
 
+def resolve_client_command(command: object) -> Path | None:
+    if not isinstance(command, str) or not command.strip():
+        return None
+
+    command = command.strip()
+    has_path_separator = os.sep in command or bool(os.altsep and os.altsep in command)
+    if has_path_separator:
+        return Path(command).expanduser().resolve()
+
+    resolved = shutil.which(command)
+    return Path(resolved).resolve() if resolved else None
+
+
+def executable_version(binary: Path | None) -> str | None:
+    if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
+        return None
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=VERSION_PROBE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+
+    first_line = result.stdout.strip().splitlines()
+    if not first_line:
+        return None
+    prefix = f"{EXPECTED_SERVER_NAME} "
+    if not first_line[0].startswith(prefix):
+        return None
+    return first_line[0].removeprefix(prefix).strip() or None
+
+
+def same_executable(left: Path | None, right: Path) -> bool:
+    if left is None or not left.exists() or not right.exists():
+        return False
+    try:
+        return left.samefile(right)
+    except OSError:
+        return left.resolve() == right.resolve()
+
+
 def client_config_checks(root: Path, binary: Path) -> list[dict]:
     home = Path.home()
+    candidate = binary.expanduser().resolve()
+    candidate_version = executable_version(candidate)
     configs = {
         "copilot-user": home / ".copilot" / "mcp-config.json",
         "copilot-workspace": root.parent / ".mcp.json",
@@ -212,14 +263,36 @@ def client_config_checks(root: Path, binary: Path) -> list[dict]:
             continue
         command = entry.get("command")
         type_ok = entry.get("type") in ("stdio", "local")
+        resolved = resolve_client_command(command)
+        command_exists = bool(resolved and resolved.is_file())
+        command_executable = bool(resolved and os.access(resolved, os.X_OK))
+        resolved_version = executable_version(resolved)
+        resolved_matches_candidate = same_executable(resolved, candidate)
+        version_matches_candidate = bool(
+            candidate_version
+            and resolved_version
+            and resolved_version == candidate_version
+        )
         checks.append(
             {
                 "client": name,
-                "status": "ok" if command == str(binary) and type_ok else "drift",
+                "status": (
+                    "ok"
+                    if type_ok
+                    and command_executable
+                    and (resolved_matches_candidate or version_matches_candidate)
+                    else "drift"
+                ),
                 "type": entry.get("type"),
+                "configured_command": command,
+                "resolved_command": str(resolved) if resolved else None,
                 "command_matches_release_binary": command == str(binary),
-                "command_exists": bool(command and Path(command).exists()),
-                "command_executable": bool(command and os.access(command, os.X_OK)),
+                "resolved_matches_release_binary": resolved_matches_candidate,
+                "candidate_version": candidate_version,
+                "resolved_version": resolved_version,
+                "version_matches_release_binary": version_matches_candidate,
+                "command_exists": command_exists,
+                "command_executable": command_executable,
             }
         )
     return checks

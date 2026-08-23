@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   reasonkit-think-mcp:
     runs-on: ubuntu-latest
@@ -15,6 +18,11 @@ jobs:
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
           rustup default 1.95.0
+      - name: Install uv 0.12.1
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.1"
+          enable-cache: false
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -23,6 +31,14 @@ jobs:
         run: cargo test --all-targets --all-features
       - name: Contract unit tests
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
+      - name: Package release candidate
+        run: cargo package --locked
+      - name: Validate MCP Registry schema
+        run: uvx --from check-jsonschema==0.38.0 check-jsonschema --schemafile https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json server.json
+      - name: Install cargo-dist 0.32.0
+        run: cargo install cargo-dist --version 0.32.0 --locked
+      - name: Validate configuration-only cargo-dist manifest
+        run: dist manifest --artifacts=local --output-format=json --no-local-paths
       - name: Build release
         run: cargo build --release
       - name: Full-pack smoke test (stdio MCP)
