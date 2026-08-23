@@ -579,6 +579,16 @@ def main() -> int:
                 "assumption_id": assumption_payload["assumption"]["assumption_id"],
                 "status": "verified",
                 "confidence": 0.95,
+                "evidence": [
+                    {
+                        "source": "smoke-test-harness",
+                        "tier": "tier1",
+                        "independence_group": "smoke-test-harness",
+                        "supports": True,
+                        "contradictory": False,
+                        "unambiguous": True,
+                    }
+                ],
                 "notes": "smoke-test confirmation",
             },
         )

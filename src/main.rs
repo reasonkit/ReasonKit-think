@@ -3257,26 +3257,34 @@ impl DeliberationStore {
             }
         }
 
-        let now = chrono::Utc::now().to_rfc3339();
-        let policy = session.verification_policy.clone();
-        let status = input.status.unwrap_or_else(|| {
-            if input.evidence.is_empty() {
-                AssumptionStatus::Proposed
-            } else {
-                match evaluate_claim_status(
-                    &input.evidence,
-                    &policy,
-                    input.critical.unwrap_or(false),
-                ) {
-                    VerificationStatus::Verified => AssumptionStatus::Verified,
-                    VerificationStatus::SourceConflict => AssumptionStatus::Falsified,
-                    VerificationStatus::DataDeficit => AssumptionStatus::Unresolved,
-                }
-            }
-        });
         let criticality = input
             .criticality
             .unwrap_or_else(|| assumption_criticality_from_text(&text, input.critical));
+        let now = chrono::Utc::now().to_rfc3339();
+        let policy = session.verification_policy.clone();
+        let evaluated_status = evaluate_claim_status(
+            &input.evidence,
+            &policy,
+            input
+                .critical
+                .unwrap_or(matches!(criticality, AssumptionCriticality::Critical)),
+        );
+        let status = match input.status {
+            Some(AssumptionStatus::Verified) => {
+                if matches!(evaluated_status, VerificationStatus::Verified) {
+                    AssumptionStatus::Verified
+                } else {
+                    AssumptionStatus::Unresolved
+                }
+            }
+            Some(status) => status,
+            None if input.evidence.is_empty() => AssumptionStatus::Proposed,
+            None => match evaluated_status {
+                VerificationStatus::Verified => AssumptionStatus::Verified,
+                VerificationStatus::SourceConflict => AssumptionStatus::Falsified,
+                VerificationStatus::DataDeficit => AssumptionStatus::Unresolved,
+            },
+        };
         let assumption_id = make_id("assumption");
         let analysis = heuristic_metadata("assumption_ledger_record", source_node_ids.clone());
 
@@ -3321,6 +3329,7 @@ impl DeliberationStore {
         input: SetAssumptionStatusInput,
     ) -> Result<SetAssumptionStatusResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
+        let policy = session.verification_policy.clone();
         let analysis = heuristic_metadata(
             "assumption_ledger_status_update",
             vec![input.assumption_id.clone()],
@@ -3330,8 +3339,6 @@ impl DeliberationStore {
             .get_mut(&input.assumption_id)
             .ok_or_else(|| format!("unknown assumption_id: {}", input.assumption_id))?;
 
-        assumption.status = input.status;
-        assumption.updated_at = chrono::Utc::now().to_rfc3339();
         if let Some(confidence) = input.confidence {
             assumption.confidence = Some(confidence.clamp(0.0, 1.0));
         }
@@ -3341,6 +3348,20 @@ impl DeliberationStore {
         if let Some(evidence) = input.evidence {
             assumption.evidence = evidence;
         }
+        assumption.status = if matches!(input.status, AssumptionStatus::Verified)
+            && !matches!(
+                evaluate_claim_status(
+                    &assumption.evidence,
+                    &policy,
+                    matches!(assumption.criticality, AssumptionCriticality::Critical),
+                ),
+                VerificationStatus::Verified
+            ) {
+            AssumptionStatus::Unresolved
+        } else {
+            input.status
+        };
+        assumption.updated_at = chrono::Utc::now().to_rfc3339();
         assumption.analysis = analysis.clone();
         let updated = assumption.clone();
         session.record_analysis(analysis);
@@ -4711,7 +4732,7 @@ impl DeliberationStore {
             .unwrap_or_else(|| session.verification_policy.clone())
             .normalize();
         session.verification_policy = policy.clone();
-        let mut matrix = Vec::new();
+        let mut updates = Vec::new();
 
         let explicit_claims = input.claims.unwrap_or_default();
         let fallback_claims = if explicit_claims.is_empty() {
@@ -4751,8 +4772,8 @@ impl DeliberationStore {
             } else {
                 ""
             };
-            matrix.push(VerificationEntry {
-                claim: claim.text,
+            updates.push(VerificationEntry {
+                claim: normalize_claim_text(&claim.text),
                 critical: claim.critical,
                 status,
                 evidence,
@@ -4764,6 +4785,17 @@ impl DeliberationStore {
             });
         }
 
+        let mut matrix = session.verification_matrix.clone();
+        for update in updates {
+            if let Some(existing) = matrix
+                .iter_mut()
+                .find(|entry| normalize_claim_text(&entry.claim) == update.claim)
+            {
+                *existing = update;
+            } else {
+                matrix.push(update);
+            }
+        }
         session.verification_matrix = matrix.clone();
         session.record_analysis(analysis.clone());
         let summary = VerificationSummary::from_entries(&matrix);
@@ -4913,26 +4945,24 @@ impl DeliberationStore {
         };
 
         let mut pipeline_blockers = Vec::new();
-        let findings = stages
-            .iter()
-            .map(|stage| {
-                let artifact: PipelineStageArtifact = run_pipeline_stage(stage, &ctx);
-                if !artifact.gate.passed {
-                    pipeline_blockers.extend(artifact.gate.blockers.clone());
-                }
-                StageFinding {
-                    stage: artifact.stage,
-                    finding: artifact.finding,
-                    confidence: artifact.confidence,
-                    confidence_basis: artifact.confidence_basis,
-                    structured: artifact.structured,
-                    gate_passed: artifact.gate.passed,
-                    gate_blockers: artifact.gate.blockers,
-                    agent_tasks: artifact.agent_tasks,
-                    analysis: analysis.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut findings = Vec::with_capacity(stages.len());
+        for stage in &stages {
+            let artifact: PipelineStageArtifact = run_pipeline_stage(stage, &ctx)?;
+            if !artifact.gate.passed {
+                pipeline_blockers.extend(artifact.gate.blockers.clone());
+            }
+            findings.push(StageFinding {
+                stage: artifact.stage,
+                finding: artifact.finding,
+                confidence: artifact.confidence,
+                confidence_basis: artifact.confidence_basis,
+                structured: artifact.structured,
+                gate_passed: artifact.gate.passed,
+                gate_blockers: artifact.gate.blockers,
+                agent_tasks: artifact.agent_tasks,
+                analysis: analysis.clone(),
+            });
+        }
 
         let has_critical_unresolved = session.verification_matrix.iter().any(|e| {
             e.critical
@@ -5005,9 +5035,10 @@ impl DeliberationStore {
             .get(&input.deliberation_id)
             .ok_or_else(|| "unknown deliberation_id".to_string())?;
         let include_raw = input.include_raw_thoughts.unwrap_or(false);
+        let audit_id = make_id("audit");
 
         let mut payload = json!({
-            "audit_id": make_id("audit"),
+            "audit_id": audit_id,
             "deliberation_id": session.deliberation_id,
             "session_id": session.session_id,
             "mode": session.mode,
@@ -5040,7 +5071,7 @@ impl DeliberationStore {
 
         Ok(ExportReasoningAuditResult {
             deliberation_id: session.deliberation_id.clone(),
-            audit_id: make_id("audit"),
+            audit_id,
             payload,
         })
     }
@@ -5382,8 +5413,15 @@ impl DeliberationStore {
         input: RecordReasoningObservationInput,
     ) -> Result<RecordReasoningObservationResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
-        if !session.nodes.contains_key(&input.action_node_id) {
-            return Err(format!("unknown action_node_id: {}", input.action_node_id));
+        match session.nodes.get(&input.action_node_id) {
+            None => return Err(format!("unknown action_node_id: {}", input.action_node_id)),
+            Some(node) if !matches!(node.node_type, ThoughtNodeType::Action { .. }) => {
+                return Err(format!(
+                    "invalid action_node_id; must reference an Action node: {}",
+                    input.action_node_id
+                ));
+            }
+            Some(_) => {}
         }
         if session.nodes.len() >= session.limits.max_nodes as usize {
             return Err("capacity limit reached: max_nodes exceeded".to_string());
@@ -5414,6 +5452,22 @@ impl DeliberationStore {
                 result: result.clone(),
             },
         };
+        let action_node = session
+            .nodes
+            .get_mut(&input.action_node_id)
+            .expect("validated action node must remain present");
+        if let ThoughtNodeType::Action {
+            tool_name,
+            parameters,
+            status,
+        } = &mut action_node.node_type
+        {
+            *status = ActionStatus::Complete;
+            action_node.content = format!(
+                "[ACTION] tool={} status={:?}\nparams={}",
+                tool_name, status, parameters
+            );
+        }
         session.insert_node(node);
         session.record_analysis(analysis.clone());
         Ok(RecordReasoningObservationResult {
@@ -7155,6 +7209,10 @@ fn evaluate_claim_status(
     } else {
         VerificationStatus::DataDeficit
     }
+}
+
+fn normalize_claim_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn has_any_ci<S: AsRef<str>>(text: &str, needles: &[S]) -> bool {
@@ -15318,6 +15376,17 @@ mod architecture_contract_tests {
     use super::*;
     use std::panic::AssertUnwindSafe;
 
+    fn qualifying_tier1_evidence(source: &str) -> EvidenceItem {
+        EvidenceItem {
+            source: source.to_string(),
+            tier: EvidenceTier::Tier1,
+            independence_group: source.to_string(),
+            supports: true,
+            contradictory: false,
+            unambiguous: true,
+        }
+    }
+
     #[test]
     fn heuristic_outputs_are_labeled_with_provenance_and_no_semantic_confidence() {
         let mut store = DeliberationStore::new(64);
@@ -15408,6 +15477,307 @@ mod architecture_contract_tests {
             json!("heuristic")
         );
         assert!(audit.payload.get("nodes").is_some());
+    }
+
+    #[test]
+    fn verification_upserts_normalized_claim_and_preserves_unrelated_blockers() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("verification-upsert".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Preserve verification history".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+
+        store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![
+                    VerifyClaimInput {
+                        text: "Release requires approval".to_string(),
+                        critical: true,
+                        evidence: Vec::new(),
+                    },
+                    VerifyClaimInput {
+                        text: "Secondary claim".to_string(),
+                        critical: false,
+                        evidence: Vec::new(),
+                    },
+                ]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("initial verification");
+
+        let updated = store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id,
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![VerifyClaimInput {
+                    text: "  Secondary   claim  ".to_string(),
+                    critical: false,
+                    evidence: vec![qualifying_tier1_evidence("secondary-source")],
+                }]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("verification upsert");
+
+        assert_eq!(updated.verification_matrix.len(), 2);
+        assert!(updated.verification_matrix.iter().any(|entry| {
+            entry.claim == "Release requires approval"
+                && entry.critical
+                && matches!(entry.status, VerificationStatus::DataDeficit)
+        }));
+        assert!(updated.verification_matrix.iter().any(|entry| {
+            entry.claim == "Secondary claim"
+                && !entry.critical
+                && matches!(entry.status, VerificationStatus::Verified)
+        }));
+        assert_eq!(updated.claim_status_summary.verified, 1);
+        assert_eq!(updated.claim_status_summary.data_deficit, 1);
+    }
+
+    #[test]
+    fn verified_assumptions_require_qualifying_evidence() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("assumption-evidence-gate".to_string()),
+            mode: Some(ReasoningMode::Got),
+            goal: "Do not self-certify assumptions".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let recorded = store
+            .record_assumption(RecordAssumptionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                text: "Critical dependency is available".to_string(),
+                source_node_ids: Vec::new(),
+                confidence: Some(0.99),
+                criticality: Some(AssumptionCriticality::Critical),
+                critical: Some(true),
+                status: Some(AssumptionStatus::Verified),
+                verifiable: Some(true),
+                depends_on: Vec::new(),
+                invalidates: Vec::new(),
+                evidence: Vec::new(),
+                notes: None,
+            })
+            .expect("record assumption");
+        assert!(matches!(
+            recorded.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(recorded.blocking_assumption_ids.len(), 1);
+
+        let insufficient = store
+            .set_assumption_status(SetAssumptionStatusInput {
+                deliberation_id: started.deliberation_id.clone(),
+                assumption_id: recorded.assumption.assumption_id.clone(),
+                status: AssumptionStatus::Verified,
+                confidence: None,
+                evidence: Some(vec![EvidenceItem {
+                    source: "secondary-source".to_string(),
+                    tier: EvidenceTier::Tier2,
+                    independence_group: "secondary-source".to_string(),
+                    supports: true,
+                    contradictory: false,
+                    unambiguous: true,
+                }]),
+                notes: None,
+            })
+            .expect("attempt evidence-deficient verification");
+        assert!(matches!(
+            insufficient.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(insufficient.blocking_assumption_ids.len(), 1);
+
+        let verified = store
+            .set_assumption_status(SetAssumptionStatusInput {
+                deliberation_id: started.deliberation_id,
+                assumption_id: recorded.assumption.assumption_id,
+                status: AssumptionStatus::Verified,
+                confidence: Some(0.95),
+                evidence: Some(vec![qualifying_tier1_evidence("official-source")]),
+                notes: None,
+            })
+            .expect("evidence-backed verification");
+        assert!(matches!(
+            verified.assumption.status,
+            AssumptionStatus::Verified
+        ));
+        assert!(verified.blocking_assumption_ids.is_empty());
+    }
+
+    #[test]
+    fn reasoning_observation_requires_action_and_completes_it_atomically() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("react-observation-integrity".to_string()),
+            mode: Some(ReasoningMode::Got),
+            goal: "Keep ReAct state consistent".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+        let root = store
+            .get(&started.deliberation_id)
+            .and_then(|session| session.frontier.first())
+            .cloned()
+            .expect("root");
+
+        let wrong_target = store.record_reasoning_observation(RecordReasoningObservationInput {
+            deliberation_id: started.deliberation_id.clone(),
+            action_node_id: root,
+            result: Some(json!({"ok": false})),
+        });
+        assert!(
+            wrong_target
+                .expect_err("thought nodes cannot own observations")
+                .contains("Action")
+        );
+
+        let action = store
+            .record_reasoning_action(RecordReasoningActionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                tool_name: "unit-test".to_string(),
+                parameters: Some(json!({"input": "value"})),
+                parent_node_id: None,
+                status: Some("planned".to_string()),
+                branch_id: None,
+                tags: None,
+                add_to_frontier: Some(false),
+            })
+            .expect("record action");
+
+        let node_count = store
+            .get(&started.deliberation_id)
+            .map(|session| session.nodes.len())
+            .expect("session");
+        store
+            .deliberations
+            .get_mut(&started.deliberation_id)
+            .expect("session")
+            .limits
+            .max_nodes = node_count as i64;
+        let capacity_failure =
+            store.record_reasoning_observation(RecordReasoningObservationInput {
+                deliberation_id: started.deliberation_id.clone(),
+                action_node_id: action.action_node_id.clone(),
+                result: Some(json!({"ok": true})),
+            });
+        assert!(
+            capacity_failure
+                .expect_err("capacity failure")
+                .contains("max_nodes")
+        );
+        let action_after_failure =
+            &store.get(&started.deliberation_id).expect("session").nodes[&action.action_node_id];
+        assert!(matches!(
+            action_after_failure.node_type,
+            ThoughtNodeType::Action {
+                status: ActionStatus::Planned,
+                ..
+            }
+        ));
+        assert!(action_after_failure.content.contains("status=Planned"));
+        assert_eq!(
+            store
+                .get(&started.deliberation_id)
+                .expect("session")
+                .nodes
+                .len(),
+            node_count
+        );
+
+        store
+            .deliberations
+            .get_mut(&started.deliberation_id)
+            .expect("session")
+            .limits
+            .max_nodes += 1;
+        let observation = store
+            .record_reasoning_observation(RecordReasoningObservationInput {
+                deliberation_id: started.deliberation_id.clone(),
+                action_node_id: action.action_node_id.clone(),
+                result: Some(json!({"ok": true})),
+            })
+            .expect("record observation");
+        let session = store.get(&started.deliberation_id).expect("session");
+        assert!(session.nodes.contains_key(&observation.observation_node_id));
+        assert!(matches!(
+            session.nodes[&action.action_node_id].node_type,
+            ThoughtNodeType::Action {
+                status: ActionStatus::Complete,
+                ..
+            }
+        ));
+        assert!(
+            session.nodes[&action.action_node_id]
+                .content
+                .contains("status=Complete")
+        );
+    }
+
+    #[test]
+    fn unknown_pipeline_stage_maps_to_invalid_input() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("unknown-pipeline-stage".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Reject misspelled governance stages".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let error = store
+            .run_pipeline(RunReasonKitPipelineInput {
+                deliberation_id: started.deliberation_id,
+                stages: Some(vec!["triangulaton".to_string()]),
+                profile: None,
+                policy_override: None,
+            })
+            .expect_err("unknown stage must fail closed");
+        let envelope = ErrorEnvelope::from_store_error(error);
+        assert_eq!(envelope.code, "invalid_input");
+    }
+
+    #[test]
+    fn audit_export_uses_one_id_for_envelope_and_payload() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("audit-id-integrity".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Export a correlatable audit".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let audit = store
+            .export_audit(ExportReasoningAuditInput {
+                deliberation_id: started.deliberation_id,
+                include_raw_thoughts: Some(false),
+            })
+            .expect("audit export");
+        assert_eq!(
+            audit.payload["audit_id"].as_str(),
+            Some(audit.audit_id.as_str())
+        );
     }
 
     #[test]
@@ -15830,16 +16200,41 @@ mod architecture_contract_tests {
             RouteDecision::GatherMoreEvidence
         ));
 
+        let rejected = store
+            .set_assumption_status(SetAssumptionStatusInput {
+                deliberation_id: started.deliberation_id.clone(),
+                assumption_id: assumption.assumption.assumption_id.clone(),
+                status: AssumptionStatus::Verified,
+                confidence: Some(0.95),
+                evidence: None,
+                notes: Some("unsupported verification attempt".to_string()),
+            })
+            .expect("unsupported verification remains unresolved");
+        assert!(matches!(
+            rejected.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(rejected.blocking_assumption_ids.len(), 1);
+
+        let still_blocked = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: None,
+            })
+            .expect("consensus remains policy-blocked");
+        assert!(still_blocked.policy_blocked);
+
         let updated = store
             .set_assumption_status(SetAssumptionStatusInput {
                 deliberation_id: started.deliberation_id.clone(),
                 assumption_id: assumption.assumption.assumption_id,
                 status: AssumptionStatus::Verified,
                 confidence: Some(0.95),
-                evidence: None,
-                notes: Some("verified in test".to_string()),
+                evidence: Some(vec![qualifying_tier1_evidence("official-dependency-check")]),
+                notes: Some("verified with qualifying evidence".to_string()),
             })
-            .expect("resolve assumption");
+            .expect("resolve assumption with evidence");
         assert!(updated.blocking_assumption_ids.is_empty());
 
         let unblocked = store
