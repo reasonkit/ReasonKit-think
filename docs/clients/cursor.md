@@ -2,37 +2,34 @@
 
 ## Official references
 
-- https://cursor.com/docs/mcp
-- https://cursor.com/docs/cli/mcp
+- <https://docs.cursor.com/context/model-context-protocol>
+- <https://docs.cursor.com/cli/mcp>
 
-## Status
+## Register
 
-- Confidence: High (official docs found).
-
-## Integration notes
-
-- Configure server command to run `reasonkit-think-mcp` over stdio.
-- Validate `tools/list` and `prompts/list` immediately after registration.
-
-### Example (`~/.cursor/mcp.json`)
+Install the release-candidate checkout on `PATH` as described in the root
+README, then add this entry to `~/.cursor/mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "reasonkit-think": {
       "type": "stdio",
-      "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
-      "args": [],
-      "env": { "TMPDIR": "/tmp" }
+      "command": "reasonkit-think-mcp",
+      "args": []
     }
   }
 }
 ```
 
-Full multi-client walkthrough: root `README.md` (collapsible sections).
+The default `core` pack exposes exactly 13 tools. Set
+`REASONKIT_TOOL_PACK=full` only as the 47-tool compatibility escape hatch.
 
-## Verification checklist
+## Verify
 
-- MCP server appears in Cursor integrations list.
-- `sequentialthinking_tools` callable.
-- `sequential-thinking-guidance` visible.
+- The MCP server appears as connected in Cursor's integrations view.
+- Tool discovery returns exactly 13 tools under the default pack.
+- The Auto → evidence → checkpoint/decision → audit path completes.
+
+If startup reports an executable error, run
+`command -v reasonkit-think-mcp` in the environment that launches Cursor.

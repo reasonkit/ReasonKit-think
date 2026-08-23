@@ -18,3 +18,10 @@ boundaries.
 
 Configured endpoint URLs are not returned. The resource reports only whether an
 endpoint is present.
+
+## Doctor contract
+
+`reasonkit-think-mcp doctor --json` reports an unset or `agent` `BACKEND_MODE`
+as healthy. Invalid values and `external` report a warning and an effective
+`backend_mode` of `agent`; `external_provider_bound` remains `false` until a
+production provider is bound. Diagnostics never interpolate an invalid value.

@@ -86,6 +86,11 @@ The result always includes:
 - `policy_blocked`: whether unresolved critical evidence blocked confidence.
 - `audit_id`: exported audit artifact id.
 
+The returned graph can contain heuristic scaffolds. Follow `next_action` and
+submit the host's actual analysis through `add_thought_node` before requesting
+an allowed `consensus_answer`; a root goal or scaffold is never a consensus
+candidate.
+
 Mode-specific fields appear under `quick`, `explore`, `map`, `sketch`, or `test`.
 
 ## Behavior Contract

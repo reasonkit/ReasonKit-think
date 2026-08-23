@@ -247,7 +247,14 @@ The Thinking Modes are supported by reusable layers:
 | Graph | Preserve dependencies, conflicts, refinements, and merges. | `link_thoughts`, `merge_thought_branches`, `reasoning://session/{id}/graph` |
 | Audit | Replay and export what happened. | `replay_reasoning_session`, `export_reasoning_audit`, `export_memory_snapshot` |
 | Mode Catalog | Discover modes, aliases, costs, tools, safety rules, and compatibility values. | `reasoning://thinking-modes` |
+| Tool Packs | Discover the active core/standard/full surface and compatibility rollback. | `reasoning://config/tool-packs` |
 | Aliases | Team-specific natural-language triggers. | `set_reasoning_aliases`, `reasoning://config/aliases` |
+
+The server defaults to the 13-tool `core` pack. Set
+`REASONKIT_TOOL_PACK=standard` for 33 everyday workflow tools or
+`REASONKIT_TOOL_PACK=full` for the complete 47-tool compatibility surface.
+Invalid values warn on stderr and fall back to core. Packs are selected at
+startup and require a server restart to change.
 
 ## Evidence Contract
 
@@ -286,6 +293,10 @@ DATA_DEFICIT or SOURCE_CONFLICT where needed, and tell me whether we can proceed
 Core:
 
 - `ARCHITECTURE.md` - technical architecture, execution model, provider boundary.
+- `MCP_STACK_RESEARCH.md` - primary-source ecosystem findings, product wedge,
+  and the sequenced post-v0.2 opportunity map.
+- `adr/0001-progressive-disclosure-and-governance-integrity.md` - accepted v0.2
+  product and protocol decision.
 
 Primary tools:
 

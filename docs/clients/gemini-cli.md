@@ -2,38 +2,41 @@
 
 ## Official references
 
-- https://geminicli.com/docs/
-- https://geminicli.com/docs/tools/mcp-server/
-- https://github.com/google-gemini/gemini-cli
+- <https://geminicli.com/docs/tools/mcp-server/>
+- <https://github.com/google-gemini/gemini-cli>
 
-## Status
+## Register
 
-- Confidence: High (official docs and repo references).
+Install the release-candidate checkout on `PATH` as described in the root
+README, then register the stdio server:
 
-## Integration notes
+```sh
+gemini mcp add --scope user reasonkit-think reasonkit-think-mcp
+gemini mcp list
+```
 
-- Register as stdio MCP server.
-- Validate via Gemini CLI MCP diagnostics commands.
-- Function declaration schemas are published in a Vertex/Gemini-friendly shape:
-  optional parameters use an explicit `type` plus `nullable: true`, not nullable
-  `anyOf` wrappers. If diagnostics fail, inspect `tools/list` and confirm
-  `consensus_answer.method` is a nullable string enum.
-
-### Example (`~/.gemini/settings.json` → `mcpServers`)
+The equivalent `mcpServers` entry is:
 
 ```json
-"reasonkit-think": {
-  "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
-  "args": [],
-  "env": { "TMPDIR": "/tmp" },
-  "trust": true
+{
+  "reasonkit-think": {
+    "command": "reasonkit-think-mcp",
+    "args": [],
+    "trust": true
+  }
 }
 ```
 
-Multi-client reference: root `README.md`.
+The server emits Gemini-compatible tool schemas: optional parameters use an
+explicit type plus `nullable: true`. The default `core` pack exposes exactly 13
+tools; use `REASONKIT_TOOL_PACK=full` only as the 47-tool compatibility escape
+hatch.
 
-## Verification checklist
+## Verify
 
-- server listed
-- tools callable
-- resources retrievable
+- `gemini mcp list` shows a connected local server.
+- Tool discovery returns exactly 13 tools under the default pack.
+- The Auto → evidence → checkpoint/decision → audit path completes.
+
+If startup reports an executable error, run
+`command -v reasonkit-think-mcp` in the environment that launches Gemini CLI.

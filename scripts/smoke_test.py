@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end MCP stdio smoke test for reasonkit-think-mcp (v1 + v2)."""
+"""End-to-end MCP stdio smoke test for the complete full tool pack."""
 
 import json
 import os
@@ -43,11 +43,16 @@ def parse_resource_text(response: dict) -> dict:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
+    contract = json.loads((root / "evals" / "tool-packs.json").read_text())
+    expected_tools = contract["toolPacks"]["full"]
     for example in root.glob("examples/*.json"):
         json.loads(example.read_text())
 
     env = os.environ.copy()
-    env["CARGO_TARGET_DIR"] = str(root / "target")
+    env.setdefault("CARGO_TARGET_DIR", str(root / "target"))
+    # The comprehensive smoke exercises every compatibility route. The product
+    # default is the 13-tool core; full is the explicit 47-tool rollback pack.
+    env["REASONKIT_TOOL_PACK"] = "full"
 
     # Drain neither stderr here; a full `cargo run` build can fill PIPE and deadlock the child.
     proc = subprocess.Popen(
@@ -113,6 +118,24 @@ def main() -> int:
             },
         )
         native_feature_triage = recv(proc)
+
+        send(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 304,
+                "method": "resources/read",
+                "params": {"uri": "reasoning://config/tool-packs"},
+            },
+        )
+        native_tool_packs = recv(proc)
+
+        think_query_unavailable = call_tool(
+            proc,
+            305,
+            "think_query",
+            {"query": "must not simulate retrieval"},
+        )
 
         # v1 checks
         v1_ok = call_tool(
@@ -294,7 +317,7 @@ def main() -> int:
             {"deliberation_id": harden_id},
         )
         harden_frontier = parse_text_result(harden_boot)["payload"]["frontier"]
-        call_tool(
+        harden_expand = call_tool(
             proc,
             21,
             "expand_thoughts",
@@ -304,6 +327,7 @@ def main() -> int:
                 "count": 1,
             },
         )
+        harden_scaffold_id = parse_text_result(harden_expand)["created_nodes"][0]["node_id"]
         harden_verify = call_tool(
             proc,
             22,
@@ -349,9 +373,41 @@ def main() -> int:
                 },
             },
         )
-        harden_consensus_relaxed = call_tool(
+        harden_action_spoof = call_tool(
+            proc,
+            250,
+            "record_reasoning_action",
+            {
+                "deliberation_id": harden_id,
+                "tool_name": "rg",
+                "parameters": {"pattern": "release"},
+                "tags": ["agent-authored"],
+                "add_to_frontier": True,
+            },
+        )
+        harden_scaffold_consensus = call_tool(
             proc,
             25,
+            "consensus_answer",
+            {"deliberation_id": harden_id},
+        )
+        harden_agent_node = call_tool(
+            proc,
+            251,
+            "add_thought_node",
+            {
+                "deliberation_id": harden_id,
+                "content": "Agent-authored assessment accepts the residual claim risk under the explicitly relaxed policy.",
+                "parent_node_id": harden_scaffold_id,
+                "edge_kind": "refines",
+                "edge_note": "replace scaffold with host-authored assessment",
+                "tags": ["smoke", "governance-authorship"],
+                "add_to_frontier": True,
+            },
+        )
+        harden_consensus_relaxed = call_tool(
+            proc,
+            252,
             "consensus_answer",
             {"deliberation_id": harden_id},
         )
@@ -579,6 +635,16 @@ def main() -> int:
                 "assumption_id": assumption_payload["assumption"]["assumption_id"],
                 "status": "verified",
                 "confidence": 0.95,
+                "evidence": [
+                    {
+                        "source": "smoke-test-harness",
+                        "tier": "tier1",
+                        "independence_group": "smoke-test-harness",
+                        "supports": True,
+                        "contradictory": False,
+                        "unambiguous": True,
+                    }
+                ],
                 "notes": "smoke-test confirmation",
             },
         )
@@ -782,40 +848,6 @@ def main() -> int:
             },
         )
 
-        expected_tools = {
-            "sequentialthinking_tools",
-            "get_thinking_history",
-            "clear_thinking_history",
-            "start_deliberation",
-            "expand_thoughts",
-            "score_thoughts",
-            "prune_thoughts",
-            "start_skeleton_of_thought",
-            "run_skeleton_elaboration",
-            "link_thoughts",
-            "merge_thought_branches",
-            "distill_thought_cluster",
-            "refine_thoughts",
-            "record_assumption",
-            "set_assumption_status",
-            "replay_reasoning_session",
-            "converge_reasoning",
-            "apply_reasoning_pattern",
-            "verify_thoughts",
-            "consensus_answer",
-            "run_reasonkit_pipeline",
-            "run_reasoning_checkpoint",
-            "plan_tool_sequence",
-            "export_memory_snapshot",
-            "export_reasoning_audit",
-            "list_reasoning_resources",
-            "read_reasoning_resource",
-            "set_verification_policy",
-            "set_reasoning_aliases",
-            "reasoning_autopilot",
-            "reasoning_intent_router",
-            "run_thinking_mode",
-        }
         expected_prompts = {
             "sequential-thinking-guidance",
             "tot-planner-guidance",
@@ -839,6 +871,9 @@ def main() -> int:
         export_payload = parse_text_result(exported)
         graph_history_payload = parse_text_result(graph_history)
         harden_verify_payload = parse_text_result(harden_verify)
+        harden_action_spoof_payload = parse_text_result(harden_action_spoof)
+        harden_scaffold_consensus_payload = parse_text_result(harden_scaffold_consensus)
+        harden_consensus_relaxed_payload = parse_text_result(harden_consensus_relaxed)
         refined_got_payload = parse_text_result(refined_got)
         resource_list_payload = parse_text_result(resources_list)
         provider_payload = parse_text_result(providers_resource)
@@ -867,21 +902,34 @@ def main() -> int:
         sot_router_payload = parse_text_result(sot_router)
         native_thinking_modes_payload = parse_resource_text(native_thinking_modes)
         native_feature_triage_payload = parse_resource_text(native_feature_triage)
+        native_tool_packs_payload = parse_resource_text(native_tool_packs)
+        think_query_unavailable_payload = parse_text_result(think_query_unavailable)
         run_mode_payload = parse_text_result(run_mode)
         feature_router_payload = parse_text_result(feature_router)
         autopilot_map_payload = parse_text_result(autopilot_map)
 
         ok = (
             "result" in initialize
-            and expected_tools.issubset(set(tools))
+            and tools == expected_tools
             and expected_prompts.issubset(set(prompts))
             and "reasoning://thinking-modes" in native_resources
+            and "reasoning://config/tool-packs" in native_resources
             and "reasoning://workflows/feature-triage" in native_resources
             and native_thinking_modes_payload.get("default_tool") == "run_thinking_mode"
             and native_thinking_modes_payload.get("default_mode") == "auto"
+            and native_thinking_modes_payload.get("active_tool_pack") == "full"
+            and native_tool_packs_payload.get("active") == "full"
+            and native_tool_packs_payload.get("default") == "core"
+            and native_tool_packs_payload.get("active_tool_count") == 47
+            and think_query_unavailable.get("result", {}).get("isError", False)
+            and think_query_unavailable_payload.get("code")
+            == "experimental_memory_unavailable"
+            and think_query_unavailable.get("result", {}).get("structuredContent")
+            == think_query_unavailable_payload
             and "recommended_sequence" in native_feature_triage_payload
             and "does not read local files" in native_feature_triage_payload.get("critical_boundary", "")
             and not v1_ok.get("result", {}).get("isError", False)
+            and v1_ok.get("result", {}).get("structuredContent") == parse_text_result(v1_ok)
             and not v1_clear.get("result", {}).get("isError", False)
             and invalid.get("result", {}).get("isError", False)
             and invalid_payload.get("history_length") == 0
@@ -947,8 +995,17 @@ def main() -> int:
             and harden_verify_payload["claim_status_summary"]["data_deficit"] >= 1
             and harden_consensus.get("result", {}).get("isError", False)
             and not harden_policy_set.get("result", {}).get("isError", False)
+            and harden_action_spoof.get("result", {}).get("isError", False)
+            and harden_action_spoof_payload.get("code") == "invalid_input"
+            and harden_scaffold_consensus.get("result", {}).get("isError", False)
+            and harden_scaffold_consensus_payload.get("code") == "consensus_blocked"
+            and "final_answer" not in harden_scaffold_consensus_payload
+            and not harden_agent_node.get("result", {}).get("isError", False)
             and not alias_set.get("result", {}).get("isError", False)
             and not harden_consensus_relaxed.get("result", {}).get("isError", False)
+            and "Agent-authored assessment" in harden_consensus_relaxed_payload["final_answer"]
+            and "SCAFFOLD" not in harden_consensus_relaxed_payload["final_answer"]
+            and "hard fail check" not in harden_consensus_relaxed_payload["final_answer"]
             and "aliases" in parse_text_result(aliases_resource)
         )
 
@@ -958,6 +1015,8 @@ def main() -> int:
             "prompts": prompts,
             "native_resources": native_resources,
             "native_thinking_modes_default_tool": native_thinking_modes_payload.get("default_tool"),
+            "native_tool_pack": native_tool_packs_payload.get("active"),
+            "think_query_error": think_query_unavailable_payload.get("code"),
             "native_feature_triage_steps": len(native_feature_triage_payload.get("recommended_sequence", [])),
             "providers_active_mode": provider_payload.get("active_mode"),
             "telemetry_graph_depth_max": telemetry_payload.get("graph_depth_max"),
@@ -976,9 +1035,21 @@ def main() -> int:
             "harden_data_deficit": harden_verify_payload["claim_status_summary"]["data_deficit"],
             "harden_consensus_error": harden_consensus.get("result", {}).get("isError"),
             "harden_policy_set": not harden_policy_set.get("result", {}).get("isError", False),
+            "harden_action_spoof_error": harden_action_spoof.get("result", {}).get(
+                "isError"
+            ),
+            "harden_scaffold_consensus_error": harden_scaffold_consensus.get(
+                "result", {}
+            ).get("isError"),
+            "harden_agent_node": not harden_agent_node.get("result", {}).get("isError", False),
             "aliases_set": not alias_set.get("result", {}).get("isError", False),
             "harden_relaxed_consensus_error": harden_consensus_relaxed.get("result", {}).get("isError"),
-            "harden_relaxed_consensus_payload": harden_consensus_relaxed.get("result", {}),
+            "harden_relaxed_consensus_route": harden_consensus_relaxed_payload.get(
+                "route_decision"
+            ),
+            "harden_relaxed_consensus_answer": harden_consensus_relaxed_payload.get(
+                "final_answer"
+            ),
             "sot_phase_id": sot_phase_id,
             "sot_elaboration_status": sot_elaboration_payload.get("status"),
             "sot_router_tools": sot_router_payload.get("tool_plan"),

@@ -2,34 +2,36 @@
 
 ## Official references
 
-- https://developers.openai.com/codex/cli/reference
-- https://developers.openai.com/codex/config-reference
-- https://github.com/openai/codex/blob/main/docs/config.md
+- <https://developers.openai.com/codex/cli/reference>
+- <https://developers.openai.com/codex/config-reference>
 
-## Status
+## Register
 
-- Confidence: High (official OpenAI docs found).
+Install the release-candidate checkout on `PATH` as described in the root
+README, then register the stdio server:
 
-## Integration notes
+```sh
+codex mcp add reasonkit-think -- reasonkit-think-mcp
+codex mcp get reasonkit-think
+```
 
-- Configure MCP server in Codex config.
-- Use stdio mode for local server process.
-
-### Example (`~/.codex/config.toml`)
+The equivalent `~/.codex/config.toml` entry is:
 
 ```toml
 [mcp_servers.reasonkit-think]
-command = "/ABSOLUTE/PATH/TO/reasonkit-think-mcp"
+command = "reasonkit-think-mcp"
 args = []
-
-[mcp_servers.reasonkit-think.env]
-TMPDIR = "/tmp"
 ```
 
-Multi-client reference: root `README.md`.
+The default `core` pack exposes the 13-tool audited decision path. Set
+`REASONKIT_TOOL_PACK=full` on this server only as a compatibility escape hatch
+for a client that requires the complete 47-tool legacy inventory.
 
-## Verification checklist
+## Verify
 
-- Codex sees server
-- `tools/list` returns v1 + v2 tools
-- Deliberation commands execute without schema errors
+- `codex mcp get reasonkit-think` reports the server as enabled.
+- Tool discovery returns exactly 13 tools under the default pack.
+- The Auto → evidence → checkpoint/decision → audit path completes.
+
+If startup reports an executable error, run
+`command -v reasonkit-think-mcp` in the environment that launches Codex.

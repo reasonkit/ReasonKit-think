@@ -20,6 +20,7 @@ pub struct NodeView {
     pub score: Option<f64>,
     pub branch_id: Option<String>,
     pub node_type: ThoughtNodeType,
+    pub agent_authored_provenance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
@@ -134,7 +135,9 @@ const SCAFFOLD_TAGS: &[&str] = &[
 ];
 
 pub fn is_agent_authored(node: &NodeView) -> bool {
-    node.tags.iter().any(|t| t == "agent-authored")
+    matches!(node.node_type, ThoughtNodeType::Thought)
+        && node.agent_authored_provenance
+        && node.tags.iter().any(|t| t == "agent-authored")
 }
 
 pub fn is_scaffold_node(node: &NodeView) -> bool {
@@ -356,8 +359,11 @@ pub struct PipelineContext<'a> {
     pub blocking_assumptions: &'a [String],
 }
 
-pub fn run_pipeline_stage(stage: &str, ctx: &PipelineContext<'_>) -> PipelineStageArtifact {
-    match stage {
+pub fn run_pipeline_stage(
+    stage: &str,
+    ctx: &PipelineContext<'_>,
+) -> Result<PipelineStageArtifact, String> {
+    let artifact = match stage {
         "constraint-mapping" => stage_constraint_mapping(ctx),
         "diverse-thinking" => stage_diverse_thinking(ctx),
         "first-principles" => stage_first_principles(ctx),
@@ -368,8 +374,9 @@ pub fn run_pipeline_stage(stage: &str, ctx: &PipelineContext<'_>) -> PipelineSta
         "triangulation" => stage_triangulation(ctx),
         "brutal-honesty" => stage_brutal_honesty(ctx),
         "calibration-routing" => stage_calibration_routing(ctx),
-        _ => stage_generic(stage, ctx),
-    }
+        _ => return Err(format!("invalid pipeline stage id: {stage}")),
+    };
+    Ok(artifact)
 }
 
 fn stage_constraint_mapping(ctx: &PipelineContext<'_>) -> PipelineStageArtifact {
@@ -684,23 +691,6 @@ fn stage_calibration_routing(ctx: &PipelineContext<'_>) -> PipelineStageArtifact
     }
 }
 
-fn stage_generic(stage: &str, ctx: &PipelineContext<'_>) -> PipelineStageArtifact {
-    PipelineStageArtifact {
-        stage: stage.to_string(),
-        finding: format!("Stage `{stage}` completed (generic protocol marker)"),
-        confidence: 0.6,
-        confidence_basis: "Unknown stage id; minimal structural pass".to_string(),
-        structured: json!({ "goal": ctx.goal }),
-        gate: StageGate {
-            stage: stage.to_string(),
-            passed: true,
-            blockers: Vec::new(),
-            recommended_tools: vec!["add_thought_node".to_string()],
-        },
-        agent_tasks: Vec::new(),
-    }
-}
-
 /// Structural MCTS over existing scored nodes (no LLM rollouts).
 pub fn mcts_recommend_path(
     nodes: &HashMap<String, NodeView>,
@@ -907,6 +897,7 @@ mod tests {
             score: None,
             branch_id: Some("b1".into()),
             node_type: ThoughtNodeType::Thought,
+            agent_authored_provenance: false,
         };
         assert!(is_scaffold_node(&n));
         assert!(!is_agent_authored(&n));

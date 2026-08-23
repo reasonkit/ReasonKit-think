@@ -1,285 +1,241 @@
 <p align="center">
-  <img src=".brand/assets/ReasonKit-think_logo_banner.png" alt="ReasonKit-think — Advanced Reasoning MCP for AI Coding Agents" width="100%"/>
+  <img src=".brand/assets/ReasonKit-think_logo_banner.png" alt="ReasonKit Think — auditable decision protocol for MCP agents" width="100%"/>
 </p>
 
-# 🧠 ReasonKit Think MCP
+# ReasonKit Think MCP
 
 <p align="center">
-  <strong>Advanced Reasoning MCP for AI Coding Agents</strong><br/>
-  <i>CoT + ToT + GoT + Verification + Governance Routing</i>
-</p>
-
-<p align="center">
-  <img alt="Rust" src="https://badges.reasonkit.sh/static/v1?label=Rust&message=1.95%2B&color=ember&logo=rust"/>
-  <img alt="MCP" src="https://badges.reasonkit.sh/static/v1?label=MCP&message=rmcp&color=teal"/>
-  <img alt="License" src="https://badges.reasonkit.sh/static/v1?label=license&message=Apache%202.0&color=pro"/>
-  <img alt="Status" src="https://badges.reasonkit.sh/static/v1?label=status&message=v1%20%2B%20v2%20live&color=ok"/>
-  <a href="https://github.com/reasonkit/reasonkit-think/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/reasonkit/reasonkit-think/actions/workflows/ci.yml/badge.svg"/></a>
+  <strong>Auditable decisions and fail-closed evidence gates for MCP agents</strong><br/>
+  <i>Designed, Not Dreamed. Turn prompts into protocols.</i>
 </p>
 
 <p align="center">
-  <a href="https://github.com/reasonkit/reasonkit-think"><strong>GitHub</strong></a>
-  ·
-  <a href="https://crates.io/crates/reasonkit-think-mcp"><strong>Crates.io</strong></a>
-  ·
-  <a href="https://reasonkit.sh"><strong>reasonkit.sh</strong></a>
+  <a href="https://github.com/reasonkit/ReasonKit-think/actions/workflows/ci.yml">
+    <img src="https://badges.reasonkit.sh/github/actions/workflow/status/reasonkit/ReasonKit-think/ci.yml?branch=main&logo=github&label=CI&color=accent" alt="CI status" />
+  </a>
+  <a href="https://crates.io/crates/reasonkit-think-mcp">
+    <img src="https://badges.reasonkit.sh/crates/v/reasonkit-think-mcp?logo=rust&color=ok" alt="Crates.io version" />
+  </a>
+  <a href="https://docs.rs/reasonkit-think-mcp">
+    <img src="https://badges.reasonkit.sh/docsrs/reasonkit-think-mcp?logo=docs.rs&color=accent" alt="docs.rs" />
+  </a>
+  <a href="https://crates.io/crates/reasonkit-think-mcp">
+    <img src="https://badges.reasonkit.sh/crates/d/reasonkit-think-mcp?color=signal&logo=rust" alt="Downloads" />
+  </a>
+  <img alt="Rust 1.95+" src="https://badges.reasonkit.sh/static/v1?label=Rust&message=1.95%2B&color=ember&logo=rust" />
+  <img alt="MCP via rmcp" src="https://badges.reasonkit.sh/static/v1?label=MCP&message=rmcp&color=teal" />
+  <a href="LICENSE">
+    <img src="https://badges.reasonkit.sh/static/v1?label=license&message=Apache%202.0&color=pro" alt="Apache-2.0" />
+  </a>
+  <a href="https://github.com/reasonkit/ReasonKit-think">
+    <img src="https://badges.reasonkit.sh/static/v1?label=status&message=v0.2%20release%20candidate&color=lease" alt="v0.2 release candidate" />
+  </a>
 </p>
 
----
+ReasonKit Think is a Rust stdio MCP server that helps a host agent turn a
+decision into an inspectable graph, test critical claims against supplied
+evidence, stop when required evidence is missing, and export an audit artifact.
 
-## 🎯 Why ReasonKit Think?
+The host agent remains the semantic engine. ReasonKit Think does not expose a
+model's private chain of thought and does not invent model-backed or
+retrieval-backed findings. It records only content explicitly submitted through
+its tools, labels deterministic heuristics, and fails closed at unsupported
+provider boundaries.
 
-Most AI agents today either reason shallowly and move too fast (causing costly mistakes) or reason deeply but become hard to debug, blindly trusting their own hallucinations.
+- GitHub: <https://github.com/reasonkit/ReasonKit-think>
+- Crate: <https://crates.io/crates/reasonkit-think-mcp>
+- MCP Registry name: `mcp-name: io.github.reasonkit/reasonkit-think`
 
-**ReasonKit Think** bridges this gap. It provides a structured, auditable, and mathematically grounded reasoning engine directly to your favorite MCP-compatible AI clients (Cursor, Claude Code, Gemini CLI, Copilot).
+## Quick start
 
-We transform abstract AI "thinking" into concrete, inspectable, and governable **Protocols**.
+### 1. Install the binary on PATH
 
-### The ReasonKit Advantage:
-* **Anti-Hallucination:** Strict evidence-based verification gates. Claims without proof are marked `DATA_DEFICIT` and fail closed.
-* **Traceable Auditability:** Every thought, branch, and decision is logged in a stateful DAG (Directed Acyclic Graph) for post-mortem analysis.
-* **Dynamic Paradigms:** Seamlessly switch between Chain-of-Thought (CoT), Tree-of-Thoughts (ToT), and Graph-of-Thoughts (GoT) on the fly.
-* **Skeleton-of-Thought Phases:** For multi-aspect problems, route into outline-first skeleton branches, elaborate them independently, then merge through GoT checkpoints.
-* **Honest Provider Boundaries:** Heuristic outputs are labeled as heuristic; model-backed and retrieval-backed analysis fail closed until real provider bindings are configured and implemented.
-* **State Survival & Observability:** Local snapshots survive process restarts, and telemetry resources expose tool latency, verification outcomes, pruning, and graph-depth metrics.
-* **Assumption-Led Reasoning:** Critical premises are tracked in an assumption ledger and can block convergence until resolved.
-* **Replayable Convergence:** Agents can replay a session timeline, run checkpoints, and converge only after quality, evidence, and assumption gates pass.
+Prerequisites: Rust 1.95+ and an MCP-compatible host.
 
----
-
-## 🧠 Thinking Modes
-
-ReasonKit Think now uses accessible user-facing Thinking Modes. The academic method names are still supported internally for compatibility, but most users should start with these names:
-
-| Mode | Internal behavior | Cost | Best for | Aliases |
-| --- | --- | --- | --- | --- |
-| **Auto** | Hybrid router / adaptive mode selector | Medium | Default entry point for most work | Autopilot, Guided, Smart, Adaptive, Flow, Default |
-| **Quick** | CoT-style concise reasoning audit | Low | Fast first pass, simple debugging, concise review | Sprint, Simple, Linear, First Pass, Baseline, Trace |
-| **Explore** | Tree-of-Thoughts branching search | High | Options, hypotheses, tradeoffs, comparisons | Branch, Diverse, Brainstorm, Compare, Scenario, Fork |
-| **Map** | Graph-of-Thoughts synthesis | High | Dependencies, conflicts, refinements, merged plans | Architect, Synthesis, Weave, Network, Merge, System |
-| **Sketch** | Skeleton-of-Thought outline-first expansion | Medium | Multi-section answers, plans, or independent lenses | Outline, Blueprint, Scaffold, Skeleton, Draft, Frame |
-| **Test** | CoVe + ReasonKit validation pipeline | Medium to high | Verification, release gates, go/no-go decisions | Verify, Audit, Proof, Guard, Red Team, Check |
-
-**Auto is the default.** Tell ReasonKit what you need; it chooses the right reasoning path and returns an auditable result.
-
-Recommended first tool:
-
-```json
-{
-  "tool": "run_thinking_mode",
-  "arguments": {
-    "mode": "Auto",
-    "intent": "Compare the migration options, verify risky claims, and return an auditable recommendation."
-  }
-}
+```sh
+git clone https://github.com/reasonkit/ReasonKit-think.git
+cd ReasonKit-think
+cargo install --locked --path .
+reasonkit-think-mcp --version
+reasonkit-think-mcp doctor --json
 ```
 
-`Test` means claim verification and governance; it does not run your project test suite.
+This source-checkout command is the presently verifiable `0.2.0` release
+candidate path. The Registry metadata is not live yet; after v0.2.0 publication
+the equivalent crates.io install will be:
 
-Clients can discover the full machine-readable mode contract through the native
-MCP resource `reasoning://thinking-modes`, including aliases, internal method
-mapping, estimated cost, required behavior, safety rules, and recommended tools.
-
-> **Example Prompt:**
-> *"Use Auto mode with reasonkit-think. Compare the migration options, verify risky claims, and return an auditable recommendation with evidence gaps."*
-
-The compatibility mapping is straightforward:
-
-- `Quick` maps to `cot`-style linear audit output.
-- `Explore` maps to `tot` branching, scoring, and pruning.
-- `Map` maps to `got` graph dependencies and synthesis.
-- `Sketch` uses a `got` session plus Skeleton-of-Thought tools.
-- `Test` uses the ReasonKit verification and governance pipeline.
-
----
-
-## 🛡️ The Verification & Governance Engine
-
-Reasoning is useless if it's based on fabricated facts. ReasonKit Think enforces **CoVe (Chain of Verification)** and **Triangulation**.
-
-When you trigger a deep deliberation, the server builds a **Verification Matrix** from claims you supply (or that the **host agent** derives and passes to `verify_thoughts`). The MCP server does not run an LLM to extract claims from thought text.
-1. **Registers Claims:** Records factual or architectural assertions with explicit evidence tiers (via `verify_thoughts` / thinking-mode `Test`).
-2. **Evaluates Evidence:** Applies tier rules and triangulation heuristics to each claim.
-3. **Fails Closed:** If a critical claim has conflicting sources (`SOURCE_CONFLICT`) or missing data (`DATA_DEFICIT`), governance routes return `GATHER_MORE_EVIDENCE` instead of unsafe conclusions.
-
-**Agent-native protocol:** `expand_thoughts` emits labeled **scaffolds**; the host agent must replace them with substantive nodes via `add_thought_node`. Responses include `next_action` coaching, optional ReAct nodes (`record_reasoning_action` / `record_reasoning_observation`), structural `mcts_select_path`, and cross-session `query_failure_memory`.
-
----
-
-## 🚀 Quickstart & Installation
-
-**Prerequisites:** Rust 1.95+ and an `rmcp`-compatible MCP host.
-
-### Install via Crates.io (Recommended)
-```bash
-cargo install reasonkit-think-mcp
+```sh
+cargo install --locked --version 0.2.0 reasonkit-think-mcp
 ```
 
-### Build from Source
-```bash
-git clone https://github.com/reasonkit/reasonkit-think.git
-cd reasonkit-think
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-cargo build --release
+Do not use an unversioned crates.io install to evaluate this release candidate:
+it currently resolves an older published release. `cargo install` places the
+executable in Cargo's binary directory, normally `~/.cargo/bin`; add that
+directory to `PATH` if the version check cannot find it.
+
+### 2. Register the stdio server
+
+Use the executable name, not a machine-specific absolute path.
+
+```sh
+codex mcp add reasonkit-think -- reasonkit-think-mcp
+claude mcp add --scope user reasonkit-think -- reasonkit-think-mcp
+gemini mcp add --scope user reasonkit-think reasonkit-think-mcp
+copilot mcp add reasonkit-think -- reasonkit-think-mcp
 ```
 
-To run a quick health check of the server and its tool surface:
-```bash
-./scripts/smoke_test.py
-```
+For Cursor and other JSON-configured hosts:
 
-To verify the release binary, protocol handshake, schema compatibility, and
-local Copilot/Cursor/Claude config paths:
-```bash
-./scripts/client_compat_check.py
-```
-
-### Docker
-
-The image packages the stdio MCP server for supervised MCP hosts:
-```bash
-docker build -t reasonkit-think-mcp .
-docker run --rm -i reasonkit-think-mcp
-```
-
----
-
-## ⚙️ MCP Client Configuration
-
-Add `reasonkit-think-mcp` to your favorite AI IDE or CLI. **Ensure you provide the ABSOLUTE PATH to the release binary.** If you built from source with the default command above, that path is usually:
-
-```text
-/path/to/reasonkit-think/target/release/reasonkit-think-mcp
-```
-
-<details>
-<summary><strong>Cursor & Cursor Agent</strong></summary>
-
-Add under `mcpServers` in `~/.cursor/mcp.json` or `.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
     "reasonkit-think": {
       "type": "stdio",
-      "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
-      "args": [],
-      "env": { "TMPDIR": "/tmp" }
+      "command": "reasonkit-think-mcp",
+      "args": []
     }
   }
 }
 ```
-Reload MCP from Cursor settings.
-</details>
 
-<details>
-<summary><strong>Claude Code</strong></summary>
+See [client-specific setup](docs/clients/) and the reusable
+[configuration examples](examples/client-configs/).
 
-Add to your `~/.claude.json`:
+### 3. Run the auditable decision path
+
+Ask your host agent:
+
+> Use reasonkit-think Auto mode. Compare the options, state the critical
+> assumptions, author the decision nodes, attach explicit evidence to risky
+> claims, stop if a critical gap remains, and return the decision plus its
+> audit artifact.
+
+The complete core path is:
+
+1. `run_thinking_mode` — start in Auto and create the working decision graph.
+2. `add_thought_node` — replace or refine a returned scaffold with the host
+   agent's actual analysis. Consensus never promotes a heuristic scaffold or
+   the original goal into a final answer.
+3. `verify_thoughts` — submit explicit claims and evidence; missing evidence is
+   `DATA_DEFICIT`, not a guessed success.
+4. `run_reasoning_checkpoint` — evaluate blockers and readiness.
+5. `consensus_answer` — produce a decision only when the configured gates allow
+   it and an agent-authored candidate is on the frontier.
+6. `export_reasoning_audit` — return the graph, verification matrix, route, and
+   recorded limitations.
+
+Use `record_assumption` before verification when a premise must remain visible
+and block the decision until resolved.
+
+## Tool packs
+
+`REASONKIT_TOOL_PACK` controls discovery breadth without changing stored data.
+
+| Pack | Tools | Intended use |
+| --- | ---: | --- |
+| `core` | 13 | Default. Complete route → deliberate → evidence → gate → decision → audit path. |
+| `standard` | 33 | Adds graph, scoring, pruning, replay, quality, and Skeleton-of-Thought operations. |
+| `full` | 47 | compatibility escape hatch for existing clients that depend on the complete legacy inventory. |
+
+Keep the default `core` pack for new installations. Set the environment variable
+on the MCP server only when a client needs a broader surface:
+
 ```json
-"reasonkit-think": {
-  "type": "stdio",
-  "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
-  "args": [],
-  "env": { "TMPDIR": "/tmp" }
+{
+  "mcpServers": {
+    "reasonkit-think": {
+      "type": "stdio",
+      "command": "reasonkit-think-mcp",
+      "args": [],
+      "env": { "REASONKIT_TOOL_PACK": "full" }
+    }
+  }
 }
 ```
-Restart your Claude Code session.
-</details>
 
-<details>
-<summary><strong>Other Clients (Gemini CLI, Codex, Copilot, OpenCode)</strong></summary>
+The exact lexical inventories are versioned in
+[`evals/tool-packs.json`](evals/tool-packs.json) and enforced in CI.
 
-For other clients, configure a standard `stdio` MCP server pointing to the absolute path of `reasonkit-think-mcp`. See the `docs/clients/` folder for comprehensive setup guides for all major AI coding platforms.
-</details>
+## Thinking modes
 
-Reusable JSON snippets are available in `examples/client-configs/`.
+Auto is the recommended entry point. The other names make routing intent
+explicit while retaining compatibility with the underlying reasoning methods.
 
-Workflow request examples are available in `examples/`:
+| Mode | Behavior | Best for |
+| --- | --- | --- |
+| **Auto** | Selects an appropriate supported path | Most decisions |
+| **Quick** | Concise linear audit | First passes and simple reviews |
+| **Explore** | Branch, score, and prune | Options and competing hypotheses |
+| **Map** | Link dependencies and synthesize | Architecture and system decisions |
+| **Sketch** | Outline, elaborate, then merge | Multi-part plans and documents |
+| **Test** | Verification and governance pipeline | Release gates and go/no-go decisions |
 
-* `run-thinking-mode-auto.json`
-* `run-thinking-mode-explore.json`
-* `run-thinking-mode-sketch.json`
-* `run-thinking-mode-test.json`
-* `feature-triage-auto-map.json`
+`Test` validates supplied claims; it does not run a repository's test suite.
+The machine-readable mode catalog is available at
+`reasoning://thinking-modes`.
 
-If a client reports `ENOENT` or "failed to connect", rebuild the release binary and rerun the compatibility check:
+## Evidence and audit contract
 
-```bash
-export CARGO_TARGET_DIR="$PWD/target"
-cargo build --release
-./scripts/client_compat_check.py
+- Claims and evidence come from the host agent or user. The server does not run
+  an LLM to extract facts from hidden reasoning.
+- Evidence tiers, independence groups, contradictions, and ambiguity are
+  evaluated deterministically.
+- Critical missing or conflicting evidence routes to `GATHER_MORE_EVIDENCE`.
+- Unresolved high/critical assumptions block convergence under the default
+  policy.
+- Heuristic scores are structural proxies with provenance and limitations; they
+  are not semantic confidence.
+- Mutable tool calls persist submitted state locally so sessions can be replayed
+  and audited.
+- The active transport is stdio. No daemon, hosted service, or telemetry export
+  is required.
+
+ReasonKit Think cannot read a repository, URL, or `@mention` by itself. Have the
+host use its normal filesystem/browser tools, then pass the relevant evidence
+packet into ReasonKit Think.
+
+## Development and verification
+
+```sh
+just check       # formatting, clippy, Rust tests, contract unit tests
+just build       # release binary
+just eval        # exact pack/protocol matrix plus planted fail-closed cases
+just audit       # deny vulnerabilities and advisory warnings
+just package-check  # build and verify the publishable crate archive
+just registry-check # validate server.json against the pinned Registry schema
+just dist-check     # validate the workflow-free cargo-dist manifest
 ```
 
----
+The full-pack end-to-end smoke path is:
 
-## 🗣️ Natural Wording Triggers
+```sh
+python3 scripts/smoke_test.py
+```
 
-You do not have to remember exact MCP tool names. `run_thinking_mode`,
-`reasoning_intent_router`, and `reasoning_autopilot` understand both the new
-mode names and legacy method names:
+Architecture, tools, prompts, and resources are indexed in
+[`docs/README.md`](docs/README.md). The deterministic runtime contract is
+described in [`evals/README.md`](evals/README.md).
 
-* **Auto:** `"auto"`, `"autopilot"`, `"guided"`, `"choose for me"`, `"default"`
-* **Quick:** `"quick"`, `"simple"`, `"sprint"`, `"linear reasoning"`, `"first pass"`
-* **Explore:** `"explore options"`, `"branch"`, `"brainstorm"`, `"compare"`, `"fork"`
-* **Map:** `"map"`, `"architect"`, `"synthesis"`, `"merge paths"`, `"network"`
-* **Sketch:** `"sketch"`, `"outline first"`, `"blueprint"`, `"scaffold"`, `"skeleton"`
-* **Test:** `"test"`, `"verify"`, `"audit"`, `"proof"`, `"red team"`, `"check"`
-* **Support layer:** `"assumption"`, `"checkpoint"`, `"quality gate"`, `"replay"`, `"memory snapshot"`, `"go/no-go"`
+## Distribution status
 
-Use `docs/README.md` for the full vocabulary, mode workflows, and tool map.
+`server.json` and `dist-workspace.toml` describe the `0.2.0` release candidate.
+This is not yet a live Registry record: crates.io publication must complete
+first, the Registry manifest must resolve that exact package version, and the
+post-publish validation must pass. The cargo-dist file is configuration only;
+this repository intentionally has no active release workflow, tag, or publish
+automation in this tranche.
 
-Common client argument shapes are accepted: arrays may be passed directly or as
-JSON-stringified arrays, numeric fields may be numeric strings, boolean fields
-may be boolean-like strings, and graph tools accept friendly node references
-such as `frontier`, `root`, and 1-based indexes like `"1"`.
+## Community
 
-ReasonKit Think does not inspect local files, repositories, URLs, or `@mentions`
-by itself. For requests such as “rank features from `features/todo/`”, first use
-your client’s filesystem/search tools to read the files, then pass the extracted
-feature packet into `run_thinking_mode` Auto and Map mode. The workflow resource
-`reasoning://workflows/feature-triage` is built for that pattern.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contract checks,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting, and
+[features/README.md](features/README.md) for the machine-checked planning-record
+inventory.
 
----
+## License
 
-## Production Contract
-
-ReasonKit Think is explicit about what it does and does not do:
-
-* `heuristic` outputs are deterministic structural proxies with provenance and limitations.
-* `model_backed` and `retrieval` provider modes are exposed as fail-closed boundaries in `reasoning://config/providers`; the server does not manufacture semantic confidence when no real provider binding exists.
-* `record_assumption` and `set_assumption_status` expose a first-class assumption ledger; unresolved high/critical assumptions gate consensus and convergence.
-* `run_reasoning_checkpoint`, `replay_reasoning_session`, and `converge_reasoning` make readiness, replayability, and final synthesis explicit MCP operations.
-* `apply_reasoning_pattern` gives agents reusable reasoning modes such as debugging, scientific method, systems mapping, dialectical synthesis, and code reasoning.
-* `start_skeleton_of_thought` and `run_skeleton_elaboration` implement a routed SoT workflow. Unsuitable tasks are blocked by default, heuristic mode creates scaffolds/prompt packs only, and model-backed mode fails closed until a real provider exists.
-* `plan_tool_sequence` returns stage-aware tool call templates; it plans but never executes tools on behalf of the caller.
-* `export_memory_snapshot` returns a memory-ready payload. External sinks are explicit `boundary_unavailable` responses unless a caller persists the payload separately.
-* `run_thinking_mode` is the primary operational mode runner for Auto, Quick, Explore, Map, Sketch, and Test.
-* `reasoning://thinking-modes` exposes the public Thinking Mode contract used by router/autopilot/run outputs.
-* Mutable tools persist state to `~/.local/share/sh.reasonkit.think/state.json` after releasing store locks.
-* `reasoning://telemetry/summary` reports in-process counters for MCP clients, alongside OpenTelemetry metric instruments.
-* The active transport is `stdio`; `reasoning://config/transports` reports streamable HTTP as not active in this build.
-
----
-
-## 📜 Showcase Prompt (Try this!)
-
-Want to test the full power of ReasonKit Think? Copy and paste this to your agent:
-
-> *"Use the reasonkit-think reasoning system to think this through deeply and transparently. Our production database is experiencing 100% CPU utilization, but traffic hasn't spiked. We have 3 theories: a bad index from yesterday's migration, a runaway background job, or a hardware degradation.
->
-> Please approach this in a way that is highly auditable:
-> 1. Start with a quick first pass to clarify assumptions (CoT).
-> 2. Switch to deeper Tree-of-Thought (ToT) reasoning to generate specific diagnostic strategies for all 3 theories.
-> 3. Verify critical claims (e.g., 'we can safely kill the background job') with evidence quality in mind.
-> 4. Use Graph-of-Thoughts (GoT) to distill the branches into a single, concrete, prioritized action plan.
-> 5. Export a traceable reasoning audit showing why this plan is trustworthy."*
-
----
+Apache-2.0. See [LICENSE](LICENSE).
 
 <p align="center">
   <img src=".brand/assets/Powered_by_ReasonKit_logo_banner.png" alt="Powered by ReasonKit" width="100%"/>
 </p>
-
-**License:** Apache-2.0
-*Designed, Not Dreamed. Turn Prompts into Protocols.*
-[reasonkit.sh](https://reasonkit.sh)

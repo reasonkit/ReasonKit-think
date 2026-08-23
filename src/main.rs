@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rmcp::handler::server::{router::prompt::PromptRouter, wrapper::Parameters};
+use rmcp::handler::server::{
+    router::{prompt::PromptRouter, tool::ToolRouter},
+    wrapper::Parameters,
+};
 use rmcp::{
     ErrorData as McpError, RoleServer,
     model::*,
@@ -39,6 +42,174 @@ const REDACTION: &str = "[redacted: possible prompt-injection text]";
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const CORE_TOOL_NAMES: &[&str] = &[
+    "add_thought_node",
+    "consensus_answer",
+    "export_reasoning_audit",
+    "get_reasoning_coaching",
+    "reasoning_intent_router",
+    "record_assumption",
+    "run_reasoning_checkpoint",
+    "run_reasonkit_pipeline",
+    "run_thinking_mode",
+    "set_assumption_status",
+    "set_verification_policy",
+    "start_deliberation",
+    "verify_thoughts",
+];
+
+const STANDARD_TOOL_NAMES: &[&str] = &[
+    "add_thought_node",
+    "apply_reasoning_pattern",
+    "consensus_answer",
+    "converge_reasoning",
+    "distill_thought_cluster",
+    "evaluate_reasoning_quality",
+    "expand_thoughts",
+    "export_memory_snapshot",
+    "export_reasoning_audit",
+    "get_reasoning_coaching",
+    "get_thinking_history",
+    "link_thoughts",
+    "list_reasoning_resources",
+    "merge_thought_branches",
+    "plan_tool_sequence",
+    "prune_thoughts",
+    "read_reasoning_resource",
+    "reasoning_intent_router",
+    "record_assumption",
+    "refine_thoughts",
+    "replay_reasoning_session",
+    "run_reasoning_checkpoint",
+    "run_reasonkit_pipeline",
+    "run_skeleton_elaboration",
+    "run_thinking_mode",
+    "score_thoughts",
+    "set_assumption_status",
+    "set_reasoning_aliases",
+    "set_scoring_rubric",
+    "set_verification_policy",
+    "start_deliberation",
+    "start_skeleton_of_thought",
+    "verify_thoughts",
+];
+
+const FULL_TOOL_NAMES: &[&str] = &[
+    "add_thought_node",
+    "apply_algorithm_template",
+    "apply_reasoning_pattern",
+    "clear_thinking_history",
+    "consensus_answer",
+    "converge_reasoning",
+    "distill_thought_cluster",
+    "evaluate_reasoning_quality",
+    "expand_thoughts",
+    "export_memory_snapshot",
+    "export_reasoning_audit",
+    "get_reasoning_coaching",
+    "get_thinking_history",
+    "link_thoughts",
+    "list_reasoning_resources",
+    "mcts_select_path",
+    "merge_thought_branches",
+    "plan_tool_sequence",
+    "prune_thoughts",
+    "query_failure_memory",
+    "read_reasoning_resource",
+    "reasoning_autopilot",
+    "reasoning_intent_router",
+    "record_assumption",
+    "record_reasoning_action",
+    "record_reasoning_observation",
+    "refine_thoughts",
+    "replay_reasoning_session",
+    "run_reasoning_checkpoint",
+    "run_reasonkit_pipeline",
+    "run_skeleton_elaboration",
+    "run_thinking_mode",
+    "score_thoughts",
+    "sequentialthinking_tools",
+    "set_assumption_status",
+    "set_reasoning_aliases",
+    "set_scoring_rubric",
+    "set_verification_policy",
+    "start_deliberation",
+    "start_skeleton_of_thought",
+    "think_query",
+    "verify_thoughts",
+    "web_research_enqueue",
+    "web_research_fetch",
+    "web_research_task_status",
+    "web_research_triangulate",
+    "web_research_verify",
+];
+
+const INVALID_TOOL_PACK_WARNING: &str =
+    "invalid REASONKIT_TOOL_PACK; expected core, standard, or full; using safe core fallback";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolPack {
+    Core,
+    Standard,
+    Full,
+}
+
+impl ToolPack {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+
+    fn members(self) -> &'static [&'static str] {
+        match self {
+            Self::Core => CORE_TOOL_NAMES,
+            Self::Standard => STANDARD_TOOL_NAMES,
+            Self::Full => FULL_TOOL_NAMES,
+        }
+    }
+
+    fn contains(self, tool_name: &str) -> bool {
+        self.members().binary_search(&tool_name).is_ok()
+    }
+
+    fn minimum_for(tool_name: &str) -> Option<Self> {
+        if Self::Core.contains(tool_name) {
+            Some(Self::Core)
+        } else if Self::Standard.contains(tool_name) {
+            Some(Self::Standard)
+        } else if Self::Full.contains(tool_name) {
+            Some(Self::Full)
+        } else {
+            None
+        }
+    }
+
+    fn resolve(raw: Option<&str>) -> (Self, Option<&'static str>) {
+        match raw.map(str::trim) {
+            None | Some("") | Some("core") => (Self::Core, None),
+            Some("standard") => (Self::Standard, None),
+            Some("full") => (Self::Full, None),
+            Some(_) => (Self::Core, Some(INVALID_TOOL_PACK_WARNING)),
+        }
+    }
+
+    fn from_env() -> Self {
+        let (pack, warning) = match std::env::var("REASONKIT_TOOL_PACK") {
+            Ok(value) => Self::resolve(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::resolve(None),
+            Err(std::env::VarError::NotUnicode(_)) => (Self::Core, Some(INVALID_TOOL_PACK_WARNING)),
+        };
+        if let Some(message) = warning {
+            tracing::warn!("{message}");
+        }
+        pack
+    }
+}
+
 macro_rules! lock_or_return {
     ($lock:expr, $store_name:literal) => {
         match $lock.lock() {
@@ -48,25 +219,112 @@ macro_rules! lock_or_return {
     };
 }
 
-/// Backend mode for reasoning and evaluation.
-/// - Agent (default): AI agent does all reasoning locally using built-in capabilities
-/// - External (future): AI agent can delegate to external LLM APIs for scoring/peer-review
+const INVALID_BACKEND_MODE_WARNING: &str =
+    "invalid BACKEND_MODE; expected agent or external; using safe agent fallback";
+const EXTERNAL_BACKEND_UNAVAILABLE_WARNING: &str = "BACKEND_MODE=external is unavailable because no external provider is bound; using safe agent fallback";
+
+/// Effective backend mode for reasoning and evaluation.
+/// The host agent is the only bound backend; reserved external configuration falls back here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 enum BackendMode {
     #[serde(rename = "agent")]
     #[default]
     Agent,
-    #[serde(rename = "external")]
-    External,
 }
 
 impl BackendMode {
-    fn from_env() -> Self {
-        match std::env::var("BACKEND_MODE").as_deref() {
-            Ok("external") => BackendMode::External,
-            _ => BackendMode::Agent,
+    fn resolve(raw: Option<&str>) -> (Self, Option<&'static str>) {
+        match raw.map(str::trim) {
+            None | Some("agent") => (Self::Agent, None),
+            Some("external") => (Self::Agent, Some(EXTERNAL_BACKEND_UNAVAILABLE_WARNING)),
+            Some(_) => (Self::Agent, Some(INVALID_BACKEND_MODE_WARNING)),
         }
     }
+
+    fn resolve_env() -> (Self, Option<&'static str>) {
+        match std::env::var("BACKEND_MODE") {
+            Ok(value) => Self::resolve(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::resolve(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                (Self::Agent, Some(INVALID_BACKEND_MODE_WARNING))
+            }
+        }
+    }
+
+    fn from_env() -> Self {
+        let (mode, warning) = Self::resolve_env();
+        if let Some(message) = warning {
+            tracing::warn!("{message}");
+        }
+        mode
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAction {
+    ServeStdio,
+    Version,
+    Help,
+    DoctorJson,
+}
+
+const CLI_HELP: &str = "ReasonKit Think MCP — governed reasoning protocols for AI agents
+
+Usage:
+  reasonkit-think-mcp                 Start the MCP stdio server
+  reasonkit-think-mcp doctor --json   Print a machine-readable installation report
+  reasonkit-think-mcp --version       Print the installed version
+  reasonkit-think-mcp --help          Print this help
+
+Environment:
+  REASONKIT_TOOL_PACK=core|standard|full  Advertised tool surface (default: core)
+  BACKEND_MODE=agent|external             Reasoning backend; external currently warns and falls back to agent";
+
+fn parse_cli_action(args: &[String]) -> Result<CliAction, String> {
+    match args {
+        [] => Ok(CliAction::ServeStdio),
+        [arg] if arg == "--version" || arg == "-V" => Ok(CliAction::Version),
+        [arg] if arg == "--help" || arg == "-h" => Ok(CliAction::Help),
+        [command] if command == "doctor" => Ok(CliAction::DoctorJson),
+        [command, format] if command == "doctor" && format == "--json" => Ok(CliAction::DoctorJson),
+        _ => Err(format!(
+            "unsupported arguments: {}\n\n{CLI_HELP}",
+            args.join(" ")
+        )),
+    }
+}
+
+fn doctor_report(
+    raw_tool_pack: Option<&str>,
+    backend_resolution: (BackendMode, Option<&'static str>),
+) -> Value {
+    let (tool_pack, tool_pack_warning) = ToolPack::resolve(raw_tool_pack);
+    let (backend_mode, backend_warning) = backend_resolution;
+    let warnings = [tool_pack_warning, backend_warning]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+
+    json!({
+        "schema_version": 1,
+        "status": if warnings.is_empty() { "ok" } else { "warning" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "transport": "stdio",
+        "active_tool_pack": tool_pack.as_str(),
+        "tool_count": tool_pack.members().len(),
+        "semantic_engine": "host_agent",
+        "backend_mode": backend_mode.as_str(),
+        "external_provider_bound": false,
+        "retrieval_provider_bound": false,
+        "structured_content": true,
+        "warnings": warnings,
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -296,9 +554,10 @@ struct ThinkServer {
     deliberations: Arc<Mutex<DeliberationStore>>,
     failure_memory: Arc<Mutex<HashMap<String, FailureModeRecord>>>,
     session_pattern_notes: Arc<Mutex<Vec<String>>>,
-    hot_memory: Arc<reasonkit_mem::storage::hot::HotMemory>,
     #[allow(dead_code)]
     backend_mode: BackendMode,
+    tool_router: ToolRouter<Self>,
+    tool_pack: ToolPack,
     #[allow(dead_code)]
     prompt_router: PromptRouter<Self>,
     obs: Observability,
@@ -511,6 +770,10 @@ impl ThinkServer {
     }
 
     fn new(max_history_size: usize) -> Self {
+        Self::new_with_tool_pack(max_history_size, ToolPack::from_env())
+    }
+
+    fn new_with_tool_pack(max_history_size: usize, tool_pack: ToolPack) -> Self {
         let path = Self::state_path().ok();
         let mut thoughts_init = ThinkingStore::new(max_history_size);
         let mut deliberations_init = DeliberationStore::new(max_history_size);
@@ -538,20 +801,59 @@ impl ThinkServer {
             "ReasonKit-think protocol mode (no server-side LLM reasoning)"
         );
 
-        let hot_memory = Arc::new(reasonkit_mem::storage::hot::HotMemory::new(
-            reasonkit_mem::storage::hot::HotMemoryConfig::default(),
-        ));
+        let mut tool_router = Self::tool_router();
+        for tool in tool_router.list_all() {
+            if !tool_pack.contains(tool.name.as_ref()) {
+                let disabled = tool_router.disable_route(tool.name);
+                debug_assert!(disabled, "generated tool route must exist");
+            }
+        }
+        assert_eq!(
+            tool_router.list_all().len(),
+            tool_pack.members().len(),
+            "tool-pack contract drift: configured names must match generated routes"
+        );
+        tracing::info!(
+            tool_pack = tool_pack.as_str(),
+            tool_count = tool_pack.members().len(),
+            "ReasonKit-think tool pack selected"
+        );
 
         Self {
             thoughts: Arc::new(Mutex::new(thoughts_init)),
             deliberations: Arc::new(Mutex::new(deliberations_init)),
             failure_memory: Arc::new(Mutex::new(failure_memory_init)),
             session_pattern_notes: Arc::new(Mutex::new(session_pattern_notes_init)),
-            hot_memory,
             backend_mode,
+            tool_router,
+            tool_pack,
             prompt_router: Self::prompt_router(),
             obs: Observability::new(),
         }
+    }
+
+    fn with_tool_pack_guidance(&self, text: String, tools: &[&str]) -> String {
+        let unavailable = tools
+            .iter()
+            .filter(|tool| !self.tool_pack.contains(tool))
+            .filter_map(|tool| {
+                ToolPack::minimum_for(tool)
+                    .map(|pack| format!("{tool} requires the {} tool pack", pack.as_str()))
+            })
+            .collect::<Vec<_>>();
+        let guidance = if unavailable.is_empty() {
+            format!(
+                "Active tool pack: {}. All tools named by this prompt are available.",
+                self.tool_pack.as_str()
+            )
+        } else {
+            format!(
+                "Active tool pack: {}. {}. Use run_thinking_mode for the core workflow or restart with the required REASONKIT_TOOL_PACK value.",
+                self.tool_pack.as_str(),
+                unavailable.join("; ")
+            )
+        };
+        format!("{text}\n\nTool-pack guidance: {guidance}")
     }
 
     fn run_thinking_mode_inner(
@@ -814,6 +1116,7 @@ impl ThinkServer {
 
         let audit = store.export_audit(ExportReasoningAuditInput {
             deliberation_id: deliberation_id.clone(),
+            format: AuditFormat::Json,
             include_raw_thoughts: Some(false),
         })?;
         executed_tools.push("export_reasoning_audit".to_string());
@@ -1181,6 +1484,7 @@ impl ThinkServer {
 
                 let audit = store.export_audit(ExportReasoningAuditInput {
                     deliberation_id: deliberation_id.clone(),
+                    format: AuditFormat::Json,
                     include_raw_thoughts: Some(true),
                 })?;
                 executed.push("export_reasoning_audit".to_string());
@@ -1920,7 +2224,7 @@ exactly what weights are active after normalization."
             Ok(out) => {
                 let persist_error = self.save_state().err();
                 if out.policy_blocked {
-                    json_tool_error(&out)
+                    consensus_blocked_tool_result(&out)
                 } else if let Some(err) = persist_error {
                     json_tool_error(&ErrorEnvelope::new("persistence_error", err, true))
                 } else {
@@ -2011,7 +2315,9 @@ exactly what weights are active after normalization."
         }
     }
 
-    #[tool(description = "Export a complete reasoning audit artifact for a deliberation.")]
+    #[tool(
+        description = "Export the canonical reasoning audit payload plus a deterministic JSON or Markdown artifact. Raw thought content is omitted unless explicitly requested."
+    )]
     fn export_reasoning_audit(
         &self,
         Parameters(input): Parameters<ExportReasoningAuditInput>,
@@ -2276,6 +2582,9 @@ exactly what weights are active after normalization."
         if input.uri == "reasoning://config/providers" {
             return json_tool_success(&provider_capabilities());
         }
+        if input.uri == "reasoning://config/tool-packs" {
+            return json_tool_success(&tool_pack_resource(self.tool_pack));
+        }
         if input.uri == "reasoning://config/web-research" {
             return json_tool_success(&json!({
                 "base_url": Self::web_research_base_url(),
@@ -2303,79 +2612,24 @@ exactly what weights are active after normalization."
             return json_tool_success(&memory_sinks_resource());
         }
         let store = lock_or_return!(self.deliberations, "deliberation");
-        match read_reasoning_resource_payload(&store, &input.uri) {
+        match read_reasoning_resource_payload(&store, &input.uri, self.tool_pack) {
             Ok(payload) => json_tool_success(&payload),
             Err(err) => json_tool_error(&ErrorEnvelope::from_store_error(err)),
         }
     }
 
     #[tool(
-        description = "Perform a blazing fast semantic query using the hot-tier memory cache, integrating BM25 + vector search and RAPTOR expansion without writing to persistent stores."
+        description = "Compatibility-only experimental memory query. No production provider is bound, so this tool fails closed with experimental_memory_unavailable and performs no retrieval."
     )]
-    fn think_query(&self, Parameters(input): Parameters<ThinkQueryInput>) -> CallToolResult {
+    fn think_query(&self, Parameters(_input): Parameters<ThinkQueryInput>) -> CallToolResult {
         let started = std::time::Instant::now();
-        let cache = &self.hot_memory;
-
-        let embedding = input.query_embedding.unwrap_or_else(|| vec![0.0; 1536]);
-        let limit = input.limit.unwrap_or(10);
-        let min_score = input.min_score.unwrap_or(0.0);
-
-        let dense_results = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                cache
-                    .search_similar_with_threshold(&embedding, limit, min_score)
-                    .await
-            })
-        });
-
-        // Initialize fusion engine
-        use reasonkit_mem::retrieval::fusion::{FusionEngine, to_ranked_results};
-        let fusion_engine = FusionEngine::rrf(60);
-        let mut results_map = std::collections::HashMap::new();
-
-        // Add dense results
-        results_map.insert("dense".to_string(), to_ranked_results(dense_results));
-
-        // TODO: In the future, add sparse (BM25) results here:
-        // results_map.insert("sparse".to_string(), to_ranked_results(sparse_results));
-
-        let fused_results = fusion_engine.fuse(results_map).unwrap_or_default();
-
-        let mut final_results = Vec::new();
-        for fused in fused_results.into_iter().take(limit) {
-            if let Some(entry) = cache.peek(&fused.id) {
-                final_results.push(HotMemoryEntryResult {
-                    id: entry.id.to_string(),
-                    content: entry.content,
-                    score: fused.fusion_score,
-                    metadata: entry.metadata,
-                });
-            }
-        }
-
-        let failure_coaching = self
-            .failure_memory
-            .lock()
-            .ok()
-            .map(|mem| {
-                let mut patterns: Vec<_> = mem.values().collect();
-                patterns.sort_by_key(|b| std::cmp::Reverse(b.occurrence_count));
-                patterns
-                    .into_iter()
-                    .take(5)
-                    .map(|p| format!("[{}] {}", p.pattern_id, p.intervention))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
         self.obs
             .record_tool_latency("think_query", started.elapsed());
-        json_tool_success(&ThinkQueryResult {
-            results: final_results,
-            latency_ms: started.elapsed().as_millis(),
-            failure_coaching,
-            semantic_engine: "host_agent".to_string(),
-        })
+        json_tool_error(&ErrorEnvelope::new(
+            "experimental_memory_unavailable",
+            "think_query has no bound production memory provider; no retrieval was performed",
+            false,
+        ))
     }
 }
 
@@ -2398,10 +2652,8 @@ impl ThinkServer {
         if let Some(problem) = input.problem {
             lines.push(format!("Problem: {problem}"));
         }
-        GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
-            lines.join("\n"),
-        )])
+        let text = self.with_tool_pack_guidance(lines.join("\n"), &["sequentialthinking_tools"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2418,7 +2670,16 @@ impl ThinkServer {
         let text = format!(
             "Plan with explicit branches.\n1) Create 3-5 candidate branches.\n2) Score each on correctness, risk, and evidence.\n3) Prune weak branches but preserve diversity.\n4) Verify critical claims before final answer.\nProblem: {problem}"
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(
+            text,
+            &[
+                "expand_thoughts",
+                "score_thoughts",
+                "prune_thoughts",
+                "verify_thoughts",
+            ],
+        );
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2441,7 +2702,20 @@ impl ThinkServer {
 5) Score, verify critical claims, run a checkpoint, then converge with GoT merge/distill before consensus.\n\
 Problem: {problem}"
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(
+            text,
+            &[
+                "start_skeleton_of_thought",
+                "run_skeleton_elaboration",
+                "add_thought_node",
+                "score_thoughts",
+                "verify_thoughts",
+                "run_reasoning_checkpoint",
+                "converge_reasoning",
+                "consensus_answer",
+            ],
+        );
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2456,7 +2730,8 @@ Problem: {problem}"
             "Apply these lenses independently then synthesize: Optimist, Pessimist, Systems Thinker, Empiricist, Contrarian, Security Adversary, Simplifier.\nTopic: {}",
             input.problem.unwrap_or_else(|| "General topic".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(text, &["add_thought_node"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2471,7 +2746,8 @@ Problem: {problem}"
             "Use Chain-of-Verification: draft -> verification questions -> independent answers -> revised final.\nTarget: {}",
             input.problem.unwrap_or_else(|| "Current draft".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(text, &["verify_thoughts"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2488,7 +2764,8 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current answer".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(text, &["verify_thoughts"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2505,7 +2782,9 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text =
+            self.with_tool_pack_guidance(text, &["run_reasoning_checkpoint", "consensus_answer"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2522,7 +2801,8 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(text, &["expand_thoughts", "add_thought_node"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2539,7 +2819,11 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(
+            text,
+            &["link_thoughts", "record_assumption", "add_thought_node"],
+        );
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2556,7 +2840,8 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(text, &["score_thoughts", "record_assumption"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2580,11 +2865,12 @@ Problem: {problem}"
 6) Final answer must name the winning feature, runner-up, rejected alternatives, exact evidence used, uncertainty, and route decision.\n\
 Do not fabricate feature names, TODO status, effort, dependencies, or implementation claims."
         );
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        let text = self.with_tool_pack_guidance(text, &["run_thinking_mode"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 #[prompt_handler]
 impl ServerHandler for ThinkServer {
     fn get_info(&self) -> ServerInfo {
@@ -2601,9 +2887,11 @@ impl ServerHandler for ThinkServer {
                 .build(),
         )
         .with_server_info(server_info)
-        .with_instructions(
-            "Use ReasonKit Think for auditable CoT, ToT, GoT, verification, governance, and reasoning-resource workflows over stdio.",
-        )
+        .with_instructions(format!(
+            "Use ReasonKit Think for auditable reasoning and fail-closed governance over stdio; active tool pack: {} ({} tools). Read reasoning://config/tool-packs for the exact surface. Restart with REASONKIT_TOOL_PACK=full for the 47-tool compatibility surface.",
+            self.tool_pack.as_str(),
+            self.tool_pack.members().len()
+        ))
     }
 
     fn list_resources(
@@ -2633,13 +2921,15 @@ impl ServerHandler for ThinkServer {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<ReadResourceResult, McpError>> + MaybeSendFuture + '_
+    ) -> impl std::future::Future<Output = Result<ReadResourceResponse, McpError>> + MaybeSendFuture + '_
     {
         let uri = request.uri;
         let payload = if uri == "reasoning://telemetry/summary" {
             Ok(self.obs.snapshot())
         } else if uri == "reasoning://config/providers" {
             Ok(provider_capabilities())
+        } else if uri == "reasoning://config/tool-packs" {
+            Ok(tool_pack_resource(self.tool_pack))
         } else if uri == "reasoning://config/web-research" {
             Ok(json!({
                 "base_url": Self::web_research_base_url(),
@@ -2668,7 +2958,7 @@ impl ServerHandler for ThinkServer {
             self.deliberations
                 .lock()
                 .map_err(|_| "deliberation store lock unavailable".to_string())
-                .and_then(|store| read_reasoning_resource_payload(&store, &uri))
+                .and_then(|store| read_reasoning_resource_payload(&store, &uri, self.tool_pack))
         };
         let result = payload.and_then(|payload| {
             serde_json::to_string_pretty(&payload)
@@ -2677,7 +2967,8 @@ impl ServerHandler for ThinkServer {
         std::future::ready(match result {
             Ok(text) => Ok(ReadResourceResult::new(vec![
                 ResourceContents::text(text, uri).with_mime_type("application/json"),
-            ])),
+            ])
+            .into()),
             Err(err) => Err(McpError::resource_not_found(err, None)),
         })
     }
@@ -3259,26 +3550,34 @@ impl DeliberationStore {
             }
         }
 
+        let criticality = match (input.criticality, input.critical) {
+            (_, Some(true)) => AssumptionCriticality::Critical,
+            (Some(criticality), _) => criticality,
+            (None, critical) => assumption_criticality_from_text(&text, critical),
+        };
         let now = chrono::Utc::now().to_rfc3339();
         let policy = session.verification_policy.clone();
-        let status = input.status.unwrap_or_else(|| {
-            if input.evidence.is_empty() {
-                AssumptionStatus::Proposed
-            } else {
-                match evaluate_claim_status(
-                    &input.evidence,
-                    &policy,
-                    input.critical.unwrap_or(false),
-                ) {
-                    VerificationStatus::Verified => AssumptionStatus::Verified,
-                    VerificationStatus::SourceConflict => AssumptionStatus::Falsified,
-                    VerificationStatus::DataDeficit => AssumptionStatus::Unresolved,
+        let evaluated_status = evaluate_claim_status(
+            &input.evidence,
+            &policy,
+            matches!(criticality, AssumptionCriticality::Critical),
+        );
+        let status = match input.status {
+            Some(AssumptionStatus::Verified) => {
+                if matches!(evaluated_status, VerificationStatus::Verified) {
+                    AssumptionStatus::Verified
+                } else {
+                    AssumptionStatus::Unresolved
                 }
             }
-        });
-        let criticality = input
-            .criticality
-            .unwrap_or_else(|| assumption_criticality_from_text(&text, input.critical));
+            Some(status) => status,
+            None if input.evidence.is_empty() => AssumptionStatus::Proposed,
+            None => match evaluated_status {
+                VerificationStatus::Verified => AssumptionStatus::Verified,
+                VerificationStatus::SourceConflict => AssumptionStatus::Falsified,
+                VerificationStatus::DataDeficit => AssumptionStatus::Unresolved,
+            },
+        };
         let assumption_id = make_id("assumption");
         let analysis = heuristic_metadata("assumption_ledger_record", source_node_ids.clone());
 
@@ -3323,6 +3622,7 @@ impl DeliberationStore {
         input: SetAssumptionStatusInput,
     ) -> Result<SetAssumptionStatusResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
+        let policy = session.verification_policy.clone();
         let analysis = heuristic_metadata(
             "assumption_ledger_status_update",
             vec![input.assumption_id.clone()],
@@ -3332,8 +3632,6 @@ impl DeliberationStore {
             .get_mut(&input.assumption_id)
             .ok_or_else(|| format!("unknown assumption_id: {}", input.assumption_id))?;
 
-        assumption.status = input.status;
-        assumption.updated_at = chrono::Utc::now().to_rfc3339();
         if let Some(confidence) = input.confidence {
             assumption.confidence = Some(confidence.clamp(0.0, 1.0));
         }
@@ -3343,6 +3641,20 @@ impl DeliberationStore {
         if let Some(evidence) = input.evidence {
             assumption.evidence = evidence;
         }
+        assumption.status = if matches!(input.status, AssumptionStatus::Verified)
+            && !matches!(
+                evaluate_claim_status(
+                    &assumption.evidence,
+                    &policy,
+                    matches!(assumption.criticality, AssumptionCriticality::Critical),
+                ),
+                VerificationStatus::Verified
+            ) {
+            AssumptionStatus::Unresolved
+        } else {
+            input.status
+        };
+        assumption.updated_at = chrono::Utc::now().to_rfc3339();
         assumption.analysis = analysis.clone();
         let updated = assumption.clone();
         session.record_analysis(analysis);
@@ -4713,7 +5025,7 @@ impl DeliberationStore {
             .unwrap_or_else(|| session.verification_policy.clone())
             .normalize();
         session.verification_policy = policy.clone();
-        let mut matrix = Vec::new();
+        let mut updates = Vec::new();
 
         let explicit_claims = input.claims.unwrap_or_default();
         let fallback_claims = if explicit_claims.is_empty() {
@@ -4753,8 +5065,8 @@ impl DeliberationStore {
             } else {
                 ""
             };
-            matrix.push(VerificationEntry {
-                claim: claim.text,
+            updates.push(VerificationEntry {
+                claim: normalize_claim_text(&claim.text),
                 critical: claim.critical,
                 status,
                 evidence,
@@ -4766,6 +5078,19 @@ impl DeliberationStore {
             });
         }
 
+        let mut matrix = session.verification_matrix.clone();
+        for mut update in updates {
+            if let Some(existing) = matrix
+                .iter_mut()
+                .find(|entry| normalize_claim_text(&entry.claim) == update.claim)
+            {
+                update.critical = existing.critical || update.critical;
+                update.status = evaluate_claim_status(&update.evidence, &policy, update.critical);
+                *existing = update;
+            } else {
+                matrix.push(update);
+            }
+        }
         session.verification_matrix = matrix.clone();
         session.record_analysis(analysis.clone());
         let summary = VerificationSummary::from_entries(&matrix);
@@ -4787,17 +5112,22 @@ impl DeliberationStore {
     fn consensus(&mut self, input: ConsensusAnswerInput) -> Result<ConsensusAnswerResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
         let method = input.method.unwrap_or(ConsensusMethod::SelfConsistency);
-        if let Some(policy) = input.policy_override {
-            session.verification_policy = policy.normalize();
-        }
-        let analysis = heuristic_metadata("consensus_route_heuristic", session.frontier.clone());
-
+        let policy = input
+            .policy_override
+            .unwrap_or_else(|| session.verification_policy.clone())
+            .normalize();
         let mut ranked = session
             .frontier
             .iter()
             .filter_map(|id| session.nodes.get(id))
             .cloned()
             .collect::<Vec<_>>();
+        let frontier_has_agent_authored = ranked
+            .iter()
+            .any(|node| is_agent_authored(&deliberation_node_view(node)));
+        if frontier_has_agent_authored {
+            ranked.retain(|node| is_agent_authored(&deliberation_node_view(node)));
+        }
         ranked.sort_by(|a, b| {
             b.score
                 .unwrap_or(0.0)
@@ -4809,6 +5139,10 @@ impl DeliberationStore {
         if top.is_empty() {
             return Err("no frontier nodes available for consensus".to_string());
         }
+        let analysis = heuristic_metadata(
+            "consensus_route_heuristic",
+            top.iter().map(|node| node.node_id.clone()).collect(),
+        );
 
         let final_answer = top
             .iter()
@@ -4827,14 +5161,25 @@ impl DeliberationStore {
             .any(|e| e.critical && !matches!(e.status, VerificationStatus::Verified));
         let blocking_assumptions = blocking_assumption_ids(session);
         let assumption_blocked = !blocking_assumptions.is_empty();
+        let authorship_blocked = !frontier_has_agent_authored;
+        let pipeline_blocked = session
+            .stage_findings
+            .iter()
+            .any(|finding| !finding.gate_passed);
+        let checkpoint_blocked = session
+            .checkpoints
+            .last()
+            .is_some_and(|checkpoint| !checkpoint.blocking_gaps.is_empty());
+        let governance_blocked = authorship_blocked || pipeline_blocked || checkpoint_blocked;
 
-        let route_decision = if critical_unresolved || unresolved > 0 || assumption_blocked {
-            RouteDecision::GatherMoreEvidence
-        } else if matches!(session.profile, ReasoningProfile::Paranoid) {
-            RouteDecision::ProceedWithCaveats
-        } else {
-            RouteDecision::Proceed
-        };
+        let route_decision =
+            if critical_unresolved || unresolved > 0 || assumption_blocked || governance_blocked {
+                RouteDecision::GatherMoreEvidence
+            } else if matches!(session.profile, ReasoningProfile::Paranoid) {
+                RouteDecision::ProceedWithCaveats
+            } else {
+                RouteDecision::Proceed
+            };
         session.route_decision = Some(route_decision);
 
         let confidence =
@@ -4846,10 +5191,9 @@ impl DeliberationStore {
             blocking_assumptions.len()
         );
 
-        let policy_blocked = (critical_unresolved || assumption_blocked)
-            && session
-                .verification_policy
-                .fail_closed_on_critical_unresolved;
+        let policy_blocked = ((critical_unresolved || assumption_blocked)
+            && policy.fail_closed_on_critical_unresolved)
+            || governance_blocked;
         session.record_analysis(analysis.clone());
 
         Ok(ConsensusAnswerResult {
@@ -4872,9 +5216,6 @@ impl DeliberationStore {
         input: RunReasonKitPipelineInput,
     ) -> Result<RunReasonKitPipelineResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
-        if let Some(policy) = input.policy_override {
-            session.verification_policy = policy.normalize();
-        }
         let analysis = heuristic_metadata("reasonkit_pipeline_heuristic", session.frontier.clone());
         let stages = input.stages.unwrap_or_else(|| {
             vec![
@@ -4915,26 +5256,24 @@ impl DeliberationStore {
         };
 
         let mut pipeline_blockers = Vec::new();
-        let findings = stages
-            .iter()
-            .map(|stage| {
-                let artifact: PipelineStageArtifact = run_pipeline_stage(stage, &ctx);
-                if !artifact.gate.passed {
-                    pipeline_blockers.extend(artifact.gate.blockers.clone());
-                }
-                StageFinding {
-                    stage: artifact.stage,
-                    finding: artifact.finding,
-                    confidence: artifact.confidence,
-                    confidence_basis: artifact.confidence_basis,
-                    structured: artifact.structured,
-                    gate_passed: artifact.gate.passed,
-                    gate_blockers: artifact.gate.blockers,
-                    agent_tasks: artifact.agent_tasks,
-                    analysis: analysis.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut findings = Vec::with_capacity(stages.len());
+        for stage in &stages {
+            let artifact: PipelineStageArtifact = run_pipeline_stage(stage, &ctx)?;
+            if !artifact.gate.passed {
+                pipeline_blockers.extend(artifact.gate.blockers.clone());
+            }
+            findings.push(StageFinding {
+                stage: artifact.stage,
+                finding: artifact.finding,
+                confidence: artifact.confidence,
+                confidence_basis: artifact.confidence_basis,
+                structured: artifact.structured,
+                gate_passed: artifact.gate.passed,
+                gate_blockers: artifact.gate.blockers,
+                agent_tasks: artifact.agent_tasks,
+                analysis: analysis.clone(),
+            });
+        }
 
         let has_critical_unresolved = session.verification_matrix.iter().any(|e| {
             e.critical
@@ -5007,9 +5346,10 @@ impl DeliberationStore {
             .get(&input.deliberation_id)
             .ok_or_else(|| "unknown deliberation_id".to_string())?;
         let include_raw = input.include_raw_thoughts.unwrap_or(false);
+        let audit_id = make_id("audit");
 
         let mut payload = json!({
-            "audit_id": make_id("audit"),
+            "audit_id": audit_id,
             "deliberation_id": session.deliberation_id,
             "session_id": session.session_id,
             "mode": session.mode,
@@ -5040,10 +5380,20 @@ impl DeliberationStore {
             payload["nodes"] = json!(session.nodes);
         }
 
+        let artifact = match input.format {
+            AuditFormat::Json => render_canonical_json(&payload)?,
+            AuditFormat::Markdown => {
+                render_audit_markdown(&audit_id, session, include_raw, &payload)
+            }
+        };
+
         Ok(ExportReasoningAuditResult {
             deliberation_id: session.deliberation_id.clone(),
-            audit_id: make_id("audit"),
+            audit_id,
             payload,
+            format: input.format,
+            content_type: input.format.content_type().to_string(),
+            artifact,
         })
     }
 
@@ -5321,6 +5671,15 @@ impl DeliberationStore {
         &mut self,
         input: RecordReasoningActionInput,
     ) -> Result<RecordReasoningActionResult, String> {
+        if input
+            .tags
+            .as_ref()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == "agent-authored"))
+        {
+            return Err(
+                "invalid action tag: `agent-authored` is reserved for add_thought_node".to_string(),
+            );
+        }
         let session = self.get_mut(&input.deliberation_id)?;
         if session.nodes.len() >= session.limits.max_nodes as usize {
             return Err("capacity limit reached: max_nodes exceeded".to_string());
@@ -5384,8 +5743,15 @@ impl DeliberationStore {
         input: RecordReasoningObservationInput,
     ) -> Result<RecordReasoningObservationResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
-        if !session.nodes.contains_key(&input.action_node_id) {
-            return Err(format!("unknown action_node_id: {}", input.action_node_id));
+        match session.nodes.get(&input.action_node_id) {
+            None => return Err(format!("unknown action_node_id: {}", input.action_node_id)),
+            Some(node) if !matches!(node.node_type, ThoughtNodeType::Action { .. }) => {
+                return Err(format!(
+                    "invalid action_node_id; must reference an Action node: {}",
+                    input.action_node_id
+                ));
+            }
+            Some(_) => {}
         }
         if session.nodes.len() >= session.limits.max_nodes as usize {
             return Err("capacity limit reached: max_nodes exceeded".to_string());
@@ -5416,6 +5782,22 @@ impl DeliberationStore {
                 result: result.clone(),
             },
         };
+        let action_node = session
+            .nodes
+            .get_mut(&input.action_node_id)
+            .expect("validated action node must remain present");
+        if let ThoughtNodeType::Action {
+            tool_name,
+            parameters,
+            status,
+        } = &mut action_node.node_type
+        {
+            *status = ActionStatus::Complete;
+            action_node.content = format!(
+                "[ACTION] tool={} status={:?}\nparams={}",
+                tool_name, status, parameters
+            );
+        }
         session.insert_node(node);
         session.record_analysis(analysis.clone());
         Ok(RecordReasoningObservationResult {
@@ -7159,6 +7541,285 @@ fn evaluate_claim_status(
     }
 }
 
+fn normalize_claim_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn render_canonical_json(payload: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&canonicalize_json(payload))
+        .map_err(|err| format!("audit JSON rendering failed: {err}"))
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys = map.keys().collect::<Vec<_>>();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize_json(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+fn render_audit_markdown(
+    audit_id: &str,
+    session: &DeliberationSession,
+    include_raw_thoughts: bool,
+    payload: &Value,
+) -> String {
+    let route = session
+        .route_decision
+        .as_ref()
+        .map(audit_label)
+        .unwrap_or_else(|| "not_recorded".to_string());
+    let active_mode = payload
+        .pointer("/provider_capabilities/active_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let semantic_engine = payload
+        .pointer("/provider_capabilities/semantic_engine")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut providers = Vec::new();
+    for analysis in &session.analysis_runs {
+        if let Some(provider) = &analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for entry in &session.verification_matrix {
+        if let Some(provider) = &entry.analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for assumption in session.assumptions.values() {
+        if let Some(provider) = &assumption.analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for stage in &session.stage_findings {
+        if let Some(provider) = &stage.analysis.provider {
+            providers.push(provider.clone());
+        }
+    }
+    for node in session.nodes.values() {
+        if let Some(provider) = &node.provenance.provider {
+            providers.push(provider.clone());
+        }
+    }
+    providers.sort();
+    providers.dedup();
+    let providers = if providers.is_empty() {
+        "none recorded".to_string()
+    } else {
+        providers.join(", ")
+    };
+
+    let mut out = String::from("# Reasoning Audit\n\n");
+    out.push_str("## Audit metadata\n\n");
+    out.push_str("| Field | Value |\n| --- | --- |\n");
+    push_markdown_row(&mut out, &["Audit ID", audit_id]);
+    push_markdown_row(&mut out, &["Deliberation ID", &session.deliberation_id]);
+    push_markdown_row(&mut out, &["Session", &session.session_id]);
+    push_markdown_row(&mut out, &["Mode", &audit_label(&session.mode)]);
+    push_markdown_row(&mut out, &["Profile", &audit_label(&session.profile)]);
+    push_markdown_row(&mut out, &["Goal", &session.goal]);
+    push_markdown_row(&mut out, &["Route decision", &route]);
+
+    out.push_str("\n## Provenance and provider boundaries\n\n");
+    if active_mode == "heuristic" {
+        out.push_str(
+            "> **HEURISTIC OUTPUT:** ReasonKit supplied deterministic structural analysis; no model-backed semantic verification is implied.\n\n",
+        );
+    } else {
+        out.push_str("> **PROVIDER-BACKED OUTPUT:** Review the provider metadata below.\n\n");
+    }
+    out.push_str("| Field | Value |\n| --- | --- |\n");
+    push_markdown_row(&mut out, &["Active analysis mode", active_mode]);
+    push_markdown_row(&mut out, &["Semantic engine", semantic_engine]);
+    push_markdown_row(&mut out, &["Recorded providers", &providers]);
+    push_markdown_row(
+        &mut out,
+        &[
+            "Boundary",
+            "Model- and retrieval-backed claims remain fail-closed unless a real provider binding is active; canonical provider details remain in payload.provider_capabilities.",
+        ],
+    );
+
+    out.push_str("\n## Verification matrix\n\n");
+    out.push_str("| Claim | Critical | Status | Evidence sources |\n| --- | --- | --- | --- |\n");
+    let mut verification = session.verification_matrix.iter().collect::<Vec<_>>();
+    verification.sort_by(|left, right| left.claim.cmp(&right.claim));
+    if verification.is_empty() {
+        push_markdown_row(&mut out, &["none", "no", "not_recorded", "none"]);
+    } else {
+        for entry in verification {
+            let mut sources = entry
+                .evidence
+                .iter()
+                .map(|evidence| format!("{} ({})", evidence.source, audit_label(&evidence.tier)))
+                .collect::<Vec<_>>();
+            sources.sort();
+            sources.dedup();
+            let sources = if sources.is_empty() {
+                "none".to_string()
+            } else {
+                sources.join(", ")
+            };
+            push_markdown_row(
+                &mut out,
+                &[
+                    &entry.claim,
+                    if entry.critical { "yes" } else { "no" },
+                    &audit_label(&entry.status),
+                    &sources,
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Assumptions\n\n");
+    out.push_str("| ID | Assumption | Status | Criticality |\n| --- | --- | --- | --- |\n");
+    let mut assumptions = session.assumptions.values().collect::<Vec<_>>();
+    assumptions.sort_by(|left, right| left.assumption_id.cmp(&right.assumption_id));
+    if assumptions.is_empty() {
+        push_markdown_row(&mut out, &["none", "none", "not_recorded", "none"]);
+    } else {
+        for assumption in assumptions {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &assumption.assumption_id,
+                    &assumption.text,
+                    &audit_label(&assumption.status),
+                    &audit_label(&assumption.criticality),
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Quality checkpoints\n\n");
+    out.push_str("| ID | Label | Route | Blocking gaps |\n| --- | --- | --- | --- |\n");
+    let mut checkpoints = session.checkpoints.iter().collect::<Vec<_>>();
+    checkpoints.sort_by(|left, right| left.checkpoint_id.cmp(&right.checkpoint_id));
+    if checkpoints.is_empty() {
+        push_markdown_row(&mut out, &["none", "none", "not_recorded", "none"]);
+    } else {
+        for checkpoint in checkpoints {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &checkpoint.checkpoint_id,
+                    &checkpoint.label,
+                    &audit_label(&checkpoint.route_decision),
+                    &sorted_markdown_values(&checkpoint.blocking_gaps),
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Pipeline gates\n\n");
+    out.push_str("| Stage | Gate | Blockers |\n| --- | --- | --- |\n");
+    let mut stages = session.stage_findings.iter().collect::<Vec<_>>();
+    stages.sort_by(|left, right| left.stage.cmp(&right.stage));
+    if stages.is_empty() {
+        push_markdown_row(&mut out, &["none", "not_recorded", "none"]);
+    } else {
+        for stage in stages {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &stage.stage,
+                    if stage.gate_passed {
+                        "passed"
+                    } else {
+                        "blocked"
+                    },
+                    &sorted_markdown_values(&stage.gate_blockers),
+                ],
+            );
+        }
+    }
+
+    out.push_str("\n## Raw thoughts\n\n");
+    if include_raw_thoughts {
+        out.push_str("| Node ID | Branch | Provider | Content |\n| --- | --- | --- | --- |\n");
+        let mut nodes = session.nodes.values().collect::<Vec<_>>();
+        nodes.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+        for node in nodes {
+            push_markdown_row(
+                &mut out,
+                &[
+                    &node.node_id,
+                    node.branch_id.as_deref().unwrap_or("none"),
+                    node.provenance.provider.as_deref().unwrap_or("none"),
+                    &node.content,
+                ],
+            );
+        }
+    } else {
+        out.push_str(
+            "Raw node content omitted. Re-export with `include_raw_thoughts=true` only when disclosure is appropriate.\n",
+        );
+    }
+
+    out
+}
+
+fn audit_label<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn sorted_markdown_values(values: &[String]) -> String {
+    if values.is_empty() {
+        return "none".to_string();
+    }
+    let mut values = values.to_vec();
+    values.sort();
+    values.dedup();
+    values.join("\n")
+}
+
+fn push_markdown_row(out: &mut String, cells: &[&str]) {
+    out.push_str("| ");
+    out.push_str(
+        &cells
+            .iter()
+            .map(|cell| markdown_table_cell(cell))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n");
+}
+
+fn markdown_table_cell(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\\', "\\\\")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "\\|")
+        .replace('!', "&#33;")
+        .replace('[', "&#91;")
+        .replace(']', "&#93;")
+        .replace('(', "&#40;")
+        .replace(')', "&#41;")
+        .replace('*', "&#42;")
+        .replace('_', "&#95;")
+        .replace('`', "&#96;")
+        .replace('~', "&#126;")
+        .replace('\n', "<br>")
+}
+
 fn has_any_ci<S: AsRef<str>>(text: &str, needles: &[S]) -> bool {
     needles
         .iter()
@@ -7854,17 +8515,38 @@ fn select_thinking_mode(inferred_modes: &[String], aliases: &ReasoningAliases) -
     }
 }
 
-fn thinking_modes_resource(aliases: &ReasoningAliases) -> Value {
+fn thinking_modes_resource(aliases: &ReasoningAliases, tool_pack: ToolPack) -> Value {
     let modes = all_thinking_modes()
         .into_iter()
-        .map(|mode| thinking_mode_contract(mode, aliases))
+        .map(|mode| {
+            let mut contract = thinking_mode_contract(mode, aliases);
+            contract
+                .primary_tools
+                .retain(|tool| tool_pack.contains(tool));
+            contract.compatible_internal_values.retain(|value| {
+                ToolPack::minimum_for(value).is_none() || tool_pack.contains(value)
+            });
+            contract
+        })
         .collect::<Vec<_>>();
+    let compatible_tools = |tools: &[&str]| -> Vec<String> {
+        tools
+            .iter()
+            .copied()
+            .filter(|tool| ToolPack::minimum_for(tool).is_none() || tool_pack.contains(tool))
+            .map(str::to_string)
+            .collect()
+    };
     json!({
         "uri": "reasoning://thinking-modes",
         "version": 1,
         "default_mode": ThinkingMode::Auto,
         "default_tool": "run_thinking_mode",
-        "compatibility_default_tool": "reasoning_autopilot",
+        "active_tool_pack": tool_pack.as_str(),
+        "tool_pack_resource": "reasoning://config/tool-packs",
+        "compatibility_default_tool": tool_pack
+            .contains("reasoning_autopilot")
+            .then_some("reasoning_autopilot"),
         "mode_order": all_thinking_modes()
             .into_iter()
             .map(thinking_mode_id)
@@ -7874,9 +8556,9 @@ fn thinking_modes_resource(aliases: &ReasoningAliases) -> Value {
             "quick": ["cot"],
             "explore": ["tot"],
             "map": ["got"],
-            "sketch": ["got", "start_skeleton_of_thought", "run_skeleton_elaboration"],
-            "test": ["reasonkit", "verify_thoughts", "run_reasonkit_pipeline"],
-            "auto": ["reasoning_autopilot", "reasoning_intent_router"]
+            "sketch": compatible_tools(&["got", "start_skeleton_of_thought", "run_skeleton_elaboration"]),
+            "test": compatible_tools(&["reasonkit", "verify_thoughts", "run_reasonkit_pipeline"]),
+            "auto": compatible_tools(&["reasoning_autopilot", "reasoning_intent_router"])
         },
         "resource_contract": {
             "resources_are_uri_addressed": true,
@@ -9026,13 +9708,49 @@ fn parse_int_env(name: &str, fallback: usize) -> usize {
 }
 
 fn json_tool_success<T: Serialize>(data: &T) -> CallToolResult {
-    let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
-    CallToolResult::success(vec![Content::text(text)])
+    json_tool_result(data, false)
 }
 
 fn json_tool_error<T: Serialize>(data: &T) -> CallToolResult {
-    let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
-    CallToolResult::error(vec![Content::text(text)])
+    json_tool_result(data, true)
+}
+
+fn consensus_blocked_tool_result(result: &ConsensusAnswerResult) -> CallToolResult {
+    json_tool_error(&json!({
+        "code": "consensus_blocked",
+        "error": "consensus is blocked by unresolved governance gates",
+        "retryable": false,
+        "deliberation_id": result.deliberation_id,
+        "route_decision": result.route_decision,
+        "policy_blocked": true,
+        "recommended_action": "resolve the reported evidence, assumption, authorship, pipeline, or checkpoint blockers before requesting consensus again",
+    }))
+}
+
+fn json_tool_result<T: Serialize>(data: &T, is_error: bool) -> CallToolResult {
+    match serde_json::to_value(data) {
+        Ok(value) => json_value_tool_result(value, is_error),
+        Err(_) => json_value_tool_result(
+            json!({
+                "code": "serialization_error",
+                "message": "failed to serialize tool result",
+                "retryable": false,
+            }),
+            true,
+        ),
+    }
+}
+
+fn json_value_tool_result(value: Value, is_error: bool) -> CallToolResult {
+    let text = serde_json::to_string_pretty(&value)
+        .expect("serde_json::Value must always serialize to JSON text");
+    let mut result = if is_error {
+        CallToolResult::structured_error(value)
+    } else {
+        CallToolResult::structured(value)
+    };
+    result.content = vec![ContentBlock::text(text)];
+    result
 }
 
 fn canonical_token(raw: &str) -> String {
@@ -11292,6 +12010,37 @@ fn provider_capabilities() -> Value {
     })
 }
 
+fn tool_pack_resource(active: ToolPack) -> Value {
+    json!({
+        "uri": "reasoning://config/tool-packs",
+        "version": 1,
+        "default": ToolPack::Core.as_str(),
+        "active": active.as_str(),
+        "active_tool_count": active.members().len(),
+        "restart_required": true,
+        "environment_variable": "REASONKIT_TOOL_PACK",
+        "invalid_value_behavior": "warn on stderr and use the safe core fallback",
+        "compatibility_rollback": "REASONKIT_TOOL_PACK=full",
+        "packs": {
+            "core": {
+                "tool_count": ToolPack::Core.members().len(),
+                "purpose": "agent-native governance golden path",
+                "tools": ToolPack::Core.members(),
+            },
+            "standard": {
+                "tool_count": ToolPack::Standard.members().len(),
+                "purpose": "core plus everyday Explore, Map, Sketch, replay, and tuning operators",
+                "tools": ToolPack::Standard.members(),
+            },
+            "full": {
+                "tool_count": ToolPack::Full.members().len(),
+                "purpose": "compatibility surface including legacy, specialist, web-sidecar, and experimental memory tools",
+                "tools": ToolPack::Full.members(),
+            }
+        }
+    })
+}
+
 fn transport_capabilities() -> Value {
     json!({
         "active_transport": "stdio",
@@ -11828,24 +12577,6 @@ struct ThinkQueryInput {
     limit: Option<usize>,
     #[serde(default)]
     min_score: Option<f32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-struct HotMemoryEntryResult {
-    id: String,
-    content: String,
-    score: f32,
-    metadata: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-struct ThinkQueryResult {
-    results: Vec<HotMemoryEntryResult>,
-    latency_ms: u128,
-    /// Cross-session failure-mode hints (host agent protocol; not LLM-generated).
-    #[serde(default)]
-    failure_coaching: Vec<String>,
-    semantic_engine: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -12567,6 +13298,7 @@ fn deliberation_node_view(node: &DeliberationNode) -> NodeView {
         score: node.score,
         branch_id: node.branch_id.clone(),
         node_type: node.node_type.clone(),
+        agent_authored_provenance: matches!(node.provenance.mode, AnalysisMode::AgentAuthored),
     }
 }
 
@@ -14046,10 +14778,30 @@ struct RunReasonKitPipelineResult {
     analysis: AnalysisMetadata,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline)]
+#[serde(rename_all = "lowercase")]
+enum AuditFormat {
+    #[default]
+    Json,
+    Markdown,
+}
+
+impl AuditFormat {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Markdown => "text/markdown; charset=utf-8",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(transform = vertex_compat_schema)]
 struct ExportReasoningAuditInput {
     deliberation_id: String,
+    #[serde(default)]
+    format: AuditFormat,
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_opt_bool")]
     include_raw_thoughts: Option<bool>,
@@ -14181,6 +14933,9 @@ struct ExportReasoningAuditResult {
     deliberation_id: String,
     audit_id: String,
     payload: Value,
+    format: AuditFormat,
+    content_type: String,
+    artifact: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -14400,6 +15155,7 @@ fn reasoning_resource_uris() -> Vec<&'static str> {
         "reasoning://session/{id}/route-decision",
         "reasoning://config/aliases",
         "reasoning://config/providers",
+        "reasoning://config/tool-packs",
         "reasoning://config/web-research",
         "reasoning://config/transports",
         "reasoning://workflows/feature-triage",
@@ -14429,6 +15185,12 @@ fn native_reasoning_resources() -> Vec<Resource> {
             "provider-capabilities",
             "Provider Capabilities",
             "Configured analysis provider boundaries and limitations.",
+        ),
+        (
+            "reasoning://config/tool-packs",
+            "tool-packs",
+            "Tool Packs",
+            "Active progressive tool surface and exact core, standard, and full memberships.",
         ),
         (
             "reasoning://config/web-research",
@@ -14469,13 +15231,10 @@ fn native_reasoning_resources() -> Vec<Resource> {
     ]
     .into_iter()
     .map(|(uri, name, title, description)| {
-        Annotated::new(
-            RawResource::new(uri, name)
-                .with_title(title)
-                .with_description(description)
-                .with_mime_type("application/json"),
-            None,
-        )
+        Resource::new(uri, name)
+            .with_title(title)
+            .with_description(description)
+            .with_mime_type("application/json")
     })
     .collect()
 }
@@ -14539,20 +15298,25 @@ fn native_reasoning_resource_templates() -> Vec<ResourceTemplate> {
     ]
     .into_iter()
     .map(|(uri_template, name, title, description)| {
-        Annotated::new(
-            RawResourceTemplate::new(uri_template, name)
-                .with_title(title)
-                .with_description(description)
-                .with_mime_type("application/json"),
-            None,
-        )
+        ResourceTemplate::new(uri_template, name)
+            .with_title(title)
+            .with_description(description)
+            .with_mime_type("application/json")
     })
     .collect()
 }
 
-fn read_reasoning_resource_payload(store: &DeliberationStore, uri: &str) -> Result<Value, String> {
+fn read_reasoning_resource_payload(
+    store: &DeliberationStore,
+    uri: &str,
+    tool_pack: ToolPack,
+) -> Result<Value, String> {
     if uri == "reasoning://thinking-modes" {
-        return Ok(thinking_modes_resource(&store.aliases));
+        return Ok(thinking_modes_resource(&store.aliases, tool_pack));
+    }
+
+    if uri == "reasoning://config/tool-packs" {
+        return Ok(tool_pack_resource(tool_pack));
     }
 
     if uri == "reasoning://config/aliases" {
@@ -14819,6 +15583,7 @@ mod input_compatibility_tests {
         }))
         .expect("audit export should accept boolean-like strings");
         assert_eq!(audit.include_raw_thoughts, Some(true));
+        assert_eq!(audit.format, AuditFormat::Json);
 
         let sot_elaboration: RunSkeletonElaborationInput = serde_json::from_value(json!({
             "deliberation_id": "delib-test",
@@ -14996,6 +15761,7 @@ mod input_compatibility_tests {
         let mode_catalog = read_reasoning_resource_payload(
             &DeliberationStore::new(64),
             "reasoning://thinking-modes",
+            ToolPack::Full,
         )
         .expect("thinking modes resource");
         assert_eq!(mode_catalog["default_mode"], json!("auto"));
@@ -15004,6 +15770,7 @@ mod input_compatibility_tests {
         let feature_workflow = read_reasoning_resource_payload(
             &DeliberationStore::new(64),
             "reasoning://workflows/feature-triage",
+            ToolPack::Full,
         )
         .expect("feature triage resource");
         assert_eq!(
@@ -15326,6 +16093,172 @@ mod architecture_contract_tests {
     use super::*;
     use std::panic::AssertUnwindSafe;
 
+    fn qualifying_tier1_evidence(source: &str) -> EvidenceItem {
+        EvidenceItem {
+            source: source.to_string(),
+            tier: EvidenceTier::Tier1,
+            independence_group: source.to_string(),
+            supports: true,
+            contradictory: false,
+            unambiguous: true,
+        }
+    }
+
+    fn seeded_audit_store() -> (DeliberationStore, String) {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("audit-session".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Review | release\nwithout <unsafe> claims".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+        let analysis = AnalysisMetadata {
+            mode: AnalysisMode::Heuristic,
+            method: "audit_fixture".to_string(),
+            provider: Some("reasonkit-think/heuristic".to_string()),
+            model: None,
+            generated_at: "2026-08-23T00:00:00Z".to_string(),
+            source_node_ids: Vec::new(),
+            limitations: heuristic_limitations(),
+        };
+        let session = store
+            .deliberations
+            .get_mut(&started.deliberation_id)
+            .expect("audit fixture session");
+        session.route_decision = Some(RouteDecision::GatherMoreEvidence);
+        session.verification_matrix = vec![
+            VerificationEntry {
+                claim: "Zeta claim".to_string(),
+                critical: false,
+                status: VerificationStatus::DataDeficit,
+                evidence: vec![EvidenceItem {
+                    source: "z-source".to_string(),
+                    tier: EvidenceTier::Tier2,
+                    independence_group: "z".to_string(),
+                    supports: true,
+                    contradictory: false,
+                    unambiguous: false,
+                }],
+                notes: "needs another source".to_string(),
+                analysis: analysis.clone(),
+            },
+            VerificationEntry {
+                claim: "Alpha | claim\nnext <tag>".to_string(),
+                critical: true,
+                status: VerificationStatus::Verified,
+                evidence: vec![
+                    qualifying_tier1_evidence("z-source"),
+                    qualifying_tier1_evidence("a|source"),
+                ],
+                notes: "verified".to_string(),
+                analysis: analysis.clone(),
+            },
+        ];
+        for (id, text, status, criticality) in [
+            (
+                "assumption-z",
+                "Zeta assumption",
+                AssumptionStatus::Proposed,
+                AssumptionCriticality::Low,
+            ),
+            (
+                "assumption-a",
+                "Alpha | assumption\nwith <tag>",
+                AssumptionStatus::Unresolved,
+                AssumptionCriticality::Critical,
+            ),
+        ] {
+            session.assumptions.insert(
+                id.to_string(),
+                AssumptionRecord {
+                    assumption_id: id.to_string(),
+                    text: text.to_string(),
+                    confidence: None,
+                    criticality,
+                    status,
+                    verifiable: true,
+                    depends_on: Vec::new(),
+                    invalidates: Vec::new(),
+                    source_node_ids: Vec::new(),
+                    evidence: Vec::new(),
+                    created_at: "2026-08-23T00:00:00Z".to_string(),
+                    updated_at: "2026-08-23T00:00:00Z".to_string(),
+                    notes: None,
+                    analysis: analysis.clone(),
+                },
+            );
+        }
+        session.checkpoints = vec![
+            QualityCheckpoint {
+                checkpoint_id: "checkpoint-z".to_string(),
+                label: "Zeta checkpoint".to_string(),
+                created_at: "2026-08-23T00:00:00Z".to_string(),
+                quality_score: 0.4,
+                quality_tier: QualityTier::Poor,
+                route_decision: RouteDecision::GatherMoreEvidence,
+                blocking_gaps: vec!["z checkpoint blocker".to_string()],
+                recommended_tools: vec!["verify_thoughts".to_string()],
+            },
+            QualityCheckpoint {
+                checkpoint_id: "checkpoint-a".to_string(),
+                label: "Alpha | checkpoint".to_string(),
+                created_at: "2026-08-23T00:00:00Z".to_string(),
+                quality_score: 0.5,
+                quality_tier: QualityTier::Adequate,
+                route_decision: RouteDecision::DeferToHuman,
+                blocking_gaps: vec!["a | checkpoint blocker".to_string()],
+                recommended_tools: vec!["consensus_answer".to_string()],
+            },
+        ];
+        session.stage_findings = vec![
+            StageFinding {
+                stage: "z-stage".to_string(),
+                finding: "z finding".to_string(),
+                confidence: 0.4,
+                confidence_basis: "fixture".to_string(),
+                structured: json!({}),
+                gate_passed: false,
+                gate_blockers: vec!["z pipeline blocker".to_string()],
+                agent_tasks: Vec::new(),
+                analysis: analysis.clone(),
+            },
+            StageFinding {
+                stage: "a-stage".to_string(),
+                finding: "a finding".to_string(),
+                confidence: 0.7,
+                confidence_basis: "fixture".to_string(),
+                structured: json!({}),
+                gate_passed: false,
+                gate_blockers: vec!["a | pipeline blocker".to_string()],
+                agent_tasks: Vec::new(),
+                analysis: analysis.clone(),
+            },
+        ];
+        for (id, content) in [
+            ("node-z", "RAW_ZETA_NODE_CONTENT"),
+            (
+                "node-a",
+                "RAW_ALPHA_NODE_CONTENT | line\n<script>alert(1)</script>",
+            ),
+        ] {
+            session.insert_node(DeliberationNode::thought(
+                id.to_string(),
+                Vec::new(),
+                content.to_string(),
+                None,
+                "2026-08-23T00:00:00Z".to_string(),
+                None,
+                vec!["fixture".to_string()],
+                analysis.clone(),
+            ));
+        }
+
+        (store, started.deliberation_id)
+    }
+
     #[test]
     fn heuristic_outputs_are_labeled_with_provenance_and_no_semantic_confidence() {
         let mut store = DeliberationStore::new(64);
@@ -15403,6 +16336,7 @@ mod architecture_contract_tests {
         let audit = store
             .export_audit(ExportReasoningAuditInput {
                 deliberation_id: started.deliberation_id,
+                format: AuditFormat::Json,
                 include_raw_thoughts: Some(true),
             })
             .expect("audit should work");
@@ -15416,6 +16350,805 @@ mod architecture_contract_tests {
             json!("heuristic")
         );
         assert!(audit.payload.get("nodes").is_some());
+    }
+
+    #[test]
+    fn verification_upserts_normalized_claim_and_preserves_unrelated_blockers() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("verification-upsert".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Preserve verification history".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+
+        store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![
+                    VerifyClaimInput {
+                        text: "Release requires approval".to_string(),
+                        critical: true,
+                        evidence: Vec::new(),
+                    },
+                    VerifyClaimInput {
+                        text: "Secondary claim".to_string(),
+                        critical: false,
+                        evidence: Vec::new(),
+                    },
+                ]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("initial verification");
+
+        let updated = store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id,
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![VerifyClaimInput {
+                    text: "  Secondary   claim  ".to_string(),
+                    critical: false,
+                    evidence: vec![qualifying_tier1_evidence("secondary-source")],
+                }]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("verification upsert");
+
+        assert_eq!(updated.verification_matrix.len(), 2);
+        assert!(updated.verification_matrix.iter().any(|entry| {
+            entry.claim == "Release requires approval"
+                && entry.critical
+                && matches!(entry.status, VerificationStatus::DataDeficit)
+        }));
+        assert!(updated.verification_matrix.iter().any(|entry| {
+            entry.claim == "Secondary claim"
+                && !entry.critical
+                && matches!(entry.status, VerificationStatus::Verified)
+        }));
+        assert_eq!(updated.claim_status_summary.verified, 1);
+        assert_eq!(updated.claim_status_summary.data_deficit, 1);
+    }
+
+    #[test]
+    fn verification_upsert_preserves_criticality_and_rechecks_evidence() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("verification-criticality-monotonic".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Keep critical release claims fail closed".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+
+        store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![VerifyClaimInput {
+                    text: "Release requires approval".to_string(),
+                    critical: true,
+                    evidence: Vec::new(),
+                }]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("initial critical verification");
+
+        let evidence = (1..=3)
+            .map(|index| EvidenceItem {
+                source: format!("secondary-source-{index}"),
+                tier: EvidenceTier::Tier2,
+                independence_group: format!("secondary-group-{index}"),
+                supports: true,
+                contradictory: false,
+                unambiguous: true,
+            })
+            .collect();
+        let updated = store
+            .verify(VerifyThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                node_ids: Vec::new(),
+                critical_claims: Vec::new(),
+                claims: Some(vec![VerifyClaimInput {
+                    text: "  Release   requires approval  ".to_string(),
+                    critical: false,
+                    evidence,
+                }]),
+                method: Some(VerificationMethod::Hybrid),
+                policy_override: None,
+            })
+            .expect("same-claim verification upsert");
+
+        assert_eq!(updated.verification_matrix.len(), 1);
+        let entry = &updated.verification_matrix[0];
+        assert!(entry.critical, "criticality must be monotonic");
+        assert!(matches!(entry.status, VerificationStatus::DataDeficit));
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id,
+                method: None,
+                policy_override: None,
+            })
+            .expect("consensus returns a policy-blocked result");
+        assert!(consensus.policy_blocked);
+        assert!(matches!(
+            consensus.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+    }
+
+    #[test]
+    fn conflicting_assumption_criticality_cannot_bypass_governance() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("assumption-criticality-conflict".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Do not downgrade an explicitly critical assumption".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let recorded = store
+            .record_assumption(RecordAssumptionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                text: "Deployment safety must be established".to_string(),
+                source_node_ids: Vec::new(),
+                confidence: Some(0.99),
+                criticality: Some(AssumptionCriticality::Medium),
+                critical: Some(true),
+                status: Some(AssumptionStatus::Verified),
+                verifiable: Some(true),
+                depends_on: Vec::new(),
+                invalidates: Vec::new(),
+                evidence: Vec::new(),
+                notes: Some("conflicting caller fields".to_string()),
+            })
+            .expect("record conflicting criticality input");
+
+        assert!(matches!(
+            recorded.assumption.criticality,
+            AssumptionCriticality::Critical
+        ));
+        assert!(matches!(
+            recorded.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(recorded.blocking_assumption_ids.len(), 1);
+
+        let checkpoint = store
+            .run_reasoning_checkpoint(RunReasoningCheckpointInput {
+                deliberation_id: started.deliberation_id.clone(),
+                label: Some("criticality conflict gate".to_string()),
+                fail_threshold: Some(0.0),
+            })
+            .expect("checkpoint");
+        assert!(matches!(
+            checkpoint.checkpoint.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+        assert!(!checkpoint.checkpoint.blocking_gaps.is_empty());
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id,
+                method: None,
+                policy_override: None,
+            })
+            .expect("blocked consensus result");
+        assert!(consensus.policy_blocked);
+        assert!(matches!(
+            consensus.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+    }
+
+    #[test]
+    fn consensus_blocks_scaffold_only_frontiers_without_persisting_override() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("scaffold-consensus-gate".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Require agent-authored reasoning before consensus".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+        let root = store
+            .get(&started.deliberation_id)
+            .and_then(|session| session.frontier.first())
+            .cloned()
+            .expect("root");
+        store
+            .expand(ExpandThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                from_node_ids: vec![root],
+                strategy: Some(ExpandStrategy::Diverse),
+                count: Some(2),
+            })
+            .expect("create scaffold-only frontier");
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: Some(verification_policy_from_text("relaxed")),
+            })
+            .expect("consensus returns a blocked result");
+
+        assert!(consensus.policy_blocked);
+        assert!(matches!(
+            consensus.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+        let session = store.get(&started.deliberation_id).expect("session");
+        assert!(
+            session
+                .verification_policy
+                .fail_closed_on_critical_unresolved
+        );
+
+        let wire = serde_json::to_value(consensus_blocked_tool_result(&consensus))
+            .expect("blocked consensus wire result");
+        assert_eq!(wire["isError"], true);
+        assert_eq!(wire["structuredContent"]["code"], "consensus_blocked");
+        let rendered = serde_json::to_string(&wire).expect("wire JSON");
+        assert!(!rendered.contains("final_answer"));
+        assert!(!rendered.contains("Require agent-authored reasoning before consensus"));
+    }
+
+    #[test]
+    fn consensus_requires_an_authored_frontier_and_never_promotes_scaffolds() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("authored-consensus-candidates".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Return only host-authored decision content".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let root_only = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: None,
+            })
+            .expect("root-only consensus returns a blocked route");
+        assert!(root_only.policy_blocked);
+
+        let spoof_error = store
+            .record_reasoning_action(RecordReasoningActionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                tool_name: "rg".to_string(),
+                parameters: Some(json!({"pattern": "release"})),
+                parent_node_id: None,
+                status: Some("planned".to_string()),
+                branch_id: None,
+                tags: Some(vec!["agent-authored".to_string()]),
+                add_to_frontier: Some(true),
+            })
+            .expect_err("agent-authored is a reserved action tag");
+        assert!(spoof_error.contains("agent-authored"));
+        let action_spoof = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: None,
+            })
+            .expect("rejected action-tag spoof leaves a blocked root-only route");
+        assert!(action_spoof.policy_blocked);
+
+        let root = store
+            .get(&started.deliberation_id)
+            .and_then(|session| session.frontier.first())
+            .cloned()
+            .expect("root");
+        let expanded = store
+            .expand(ExpandThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                from_node_ids: vec![root],
+                strategy: Some(ExpandStrategy::Diverse),
+                count: Some(1),
+            })
+            .expect("scaffold expansion");
+        let scaffold_id = expanded.created_nodes[0].node_id.clone();
+        let authored = store
+            .add_thought_node(AddThoughtNodeInput {
+                deliberation_id: started.deliberation_id.clone(),
+                content: "Ship only after the signed release evidence is attached.".to_string(),
+                parent_node_id: Some(scaffold_id),
+                edge_kind: Some(GraphEdgeKind::Refines),
+                edge_note: Some("host-authored replacement".to_string()),
+                tags: None,
+                branch_id: None,
+                add_to_frontier: Some(true),
+            })
+            .expect("agent-authored frontier node");
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id,
+                method: None,
+                policy_override: None,
+            })
+            .expect("authored consensus");
+        assert!(!consensus.policy_blocked);
+        assert!(consensus.final_answer.contains("signed release evidence"));
+        assert!(!consensus.final_answer.contains("SCAFFOLD"));
+        assert!(!consensus.final_answer.contains("Hypothesis:"));
+        assert!(!consensus.final_answer.contains("Return only host-authored"));
+        assert_eq!(consensus.analysis.source_node_ids, vec![authored.node_id]);
+    }
+
+    #[test]
+    fn markdown_table_cells_neutralize_active_markdown() {
+        let escaped = markdown_table_cell(
+            "![pixel](https://attacker.invalid/audit.png) [click](https://attacker.invalid) `code` *bold* _under_",
+        );
+        for active in ["![", "](", "`code`", "*bold*", "_under_"] {
+            assert!(
+                !escaped.contains(active),
+                "active Markdown remained: {active}"
+            );
+        }
+        assert!(escaped.contains("&#33;&#91;pixel&#93;&#40;"));
+        assert!(escaped.contains("&#96;code&#96;"));
+    }
+
+    #[test]
+    fn verified_assumptions_require_qualifying_evidence() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("assumption-evidence-gate".to_string()),
+            mode: Some(ReasoningMode::Got),
+            goal: "Do not self-certify assumptions".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let recorded = store
+            .record_assumption(RecordAssumptionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                text: "Critical dependency is available".to_string(),
+                source_node_ids: Vec::new(),
+                confidence: Some(0.99),
+                criticality: Some(AssumptionCriticality::Critical),
+                critical: Some(true),
+                status: Some(AssumptionStatus::Verified),
+                verifiable: Some(true),
+                depends_on: Vec::new(),
+                invalidates: Vec::new(),
+                evidence: Vec::new(),
+                notes: None,
+            })
+            .expect("record assumption");
+        assert!(matches!(
+            recorded.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(recorded.blocking_assumption_ids.len(), 1);
+
+        let insufficient = store
+            .set_assumption_status(SetAssumptionStatusInput {
+                deliberation_id: started.deliberation_id.clone(),
+                assumption_id: recorded.assumption.assumption_id.clone(),
+                status: AssumptionStatus::Verified,
+                confidence: None,
+                evidence: Some(vec![EvidenceItem {
+                    source: "secondary-source".to_string(),
+                    tier: EvidenceTier::Tier2,
+                    independence_group: "secondary-source".to_string(),
+                    supports: true,
+                    contradictory: false,
+                    unambiguous: true,
+                }]),
+                notes: None,
+            })
+            .expect("attempt evidence-deficient verification");
+        assert!(matches!(
+            insufficient.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(insufficient.blocking_assumption_ids.len(), 1);
+
+        let verified = store
+            .set_assumption_status(SetAssumptionStatusInput {
+                deliberation_id: started.deliberation_id,
+                assumption_id: recorded.assumption.assumption_id,
+                status: AssumptionStatus::Verified,
+                confidence: Some(0.95),
+                evidence: Some(vec![qualifying_tier1_evidence("official-source")]),
+                notes: None,
+            })
+            .expect("evidence-backed verification");
+        assert!(matches!(
+            verified.assumption.status,
+            AssumptionStatus::Verified
+        ));
+        assert!(verified.blocking_assumption_ids.is_empty());
+    }
+
+    #[test]
+    fn reasoning_observation_requires_action_and_completes_it_atomically() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("react-observation-integrity".to_string()),
+            mode: Some(ReasoningMode::Got),
+            goal: "Keep ReAct state consistent".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+        let root = store
+            .get(&started.deliberation_id)
+            .and_then(|session| session.frontier.first())
+            .cloned()
+            .expect("root");
+
+        let wrong_target = store.record_reasoning_observation(RecordReasoningObservationInput {
+            deliberation_id: started.deliberation_id.clone(),
+            action_node_id: root,
+            result: Some(json!({"ok": false})),
+        });
+        assert!(
+            wrong_target
+                .expect_err("thought nodes cannot own observations")
+                .contains("Action")
+        );
+
+        let action = store
+            .record_reasoning_action(RecordReasoningActionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                tool_name: "unit-test".to_string(),
+                parameters: Some(json!({"input": "value"})),
+                parent_node_id: None,
+                status: Some("planned".to_string()),
+                branch_id: None,
+                tags: None,
+                add_to_frontier: Some(false),
+            })
+            .expect("record action");
+
+        let node_count = store
+            .get(&started.deliberation_id)
+            .map(|session| session.nodes.len())
+            .expect("session");
+        store
+            .deliberations
+            .get_mut(&started.deliberation_id)
+            .expect("session")
+            .limits
+            .max_nodes = node_count as i64;
+        let capacity_failure =
+            store.record_reasoning_observation(RecordReasoningObservationInput {
+                deliberation_id: started.deliberation_id.clone(),
+                action_node_id: action.action_node_id.clone(),
+                result: Some(json!({"ok": true})),
+            });
+        assert!(
+            capacity_failure
+                .expect_err("capacity failure")
+                .contains("max_nodes")
+        );
+        let action_after_failure =
+            &store.get(&started.deliberation_id).expect("session").nodes[&action.action_node_id];
+        assert!(matches!(
+            action_after_failure.node_type,
+            ThoughtNodeType::Action {
+                status: ActionStatus::Planned,
+                ..
+            }
+        ));
+        assert!(action_after_failure.content.contains("status=Planned"));
+        assert_eq!(
+            store
+                .get(&started.deliberation_id)
+                .expect("session")
+                .nodes
+                .len(),
+            node_count
+        );
+
+        store
+            .deliberations
+            .get_mut(&started.deliberation_id)
+            .expect("session")
+            .limits
+            .max_nodes += 1;
+        let observation = store
+            .record_reasoning_observation(RecordReasoningObservationInput {
+                deliberation_id: started.deliberation_id.clone(),
+                action_node_id: action.action_node_id.clone(),
+                result: Some(json!({"ok": true})),
+            })
+            .expect("record observation");
+        let session = store.get(&started.deliberation_id).expect("session");
+        assert!(session.nodes.contains_key(&observation.observation_node_id));
+        assert!(matches!(
+            session.nodes[&action.action_node_id].node_type,
+            ThoughtNodeType::Action {
+                status: ActionStatus::Complete,
+                ..
+            }
+        ));
+        assert!(
+            session.nodes[&action.action_node_id]
+                .content
+                .contains("status=Complete")
+        );
+    }
+
+    #[test]
+    fn unknown_pipeline_stage_maps_to_invalid_input() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("unknown-pipeline-stage".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Reject misspelled governance stages".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let error = store
+            .run_pipeline(RunReasonKitPipelineInput {
+                deliberation_id: started.deliberation_id,
+                stages: Some(vec!["triangulaton".to_string()]),
+                profile: None,
+                policy_override: None,
+            })
+            .expect_err("unknown stage must fail closed");
+        let envelope = ErrorEnvelope::from_store_error(error);
+        assert_eq!(envelope.code, "invalid_input");
+    }
+
+    #[test]
+    fn rejected_pipeline_call_leaves_session_unchanged() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("rejected-pipeline-transaction".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Reject invalid pipeline requests atomically".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+        let before = serde_json::to_value(
+            store
+                .get(&started.deliberation_id)
+                .expect("deliberation session"),
+        )
+        .expect("serialize session before rejected call");
+
+        let error = store
+            .run_pipeline(RunReasonKitPipelineInput {
+                deliberation_id: started.deliberation_id.clone(),
+                stages: Some(vec!["unknown-stage".to_string()]),
+                profile: None,
+                policy_override: Some(verification_policy_from_text("relaxed")),
+            })
+            .expect_err("unknown stage must fail closed");
+        assert!(error.contains("invalid pipeline stage"));
+
+        let after = serde_json::to_value(
+            store
+                .get(&started.deliberation_id)
+                .expect("deliberation session"),
+        )
+        .expect("serialize session after rejected call");
+        assert_eq!(after, before, "failed calls must not retain partial state");
+    }
+
+    #[test]
+    fn pipeline_policy_override_is_call_scoped() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("pipeline-call-scoped-policy".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Keep session verification policy explicit".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Paranoid),
+            limits: None,
+            verification_policy: None,
+        });
+        let policy_before = serde_json::to_value(
+            &store
+                .get(&started.deliberation_id)
+                .expect("deliberation session")
+                .verification_policy,
+        )
+        .expect("serialize policy before pipeline call");
+
+        store
+            .run_pipeline(RunReasonKitPipelineInput {
+                deliberation_id: started.deliberation_id.clone(),
+                stages: Some(vec!["causal-modeling".to_string()]),
+                profile: None,
+                policy_override: Some(verification_policy_from_text("relaxed")),
+            })
+            .expect("known pipeline stage");
+
+        let policy_after = serde_json::to_value(
+            &store
+                .get(&started.deliberation_id)
+                .expect("deliberation session")
+                .verification_policy,
+        )
+        .expect("serialize policy after pipeline call");
+        assert_eq!(
+            policy_after, policy_before,
+            "pipeline policy overrides must not persist on the session"
+        );
+    }
+
+    #[test]
+    fn audit_export_uses_one_id_for_envelope_and_payload() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("audit-id-integrity".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Export a correlatable audit".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let audit = store
+            .export_audit(ExportReasoningAuditInput {
+                deliberation_id: started.deliberation_id,
+                format: AuditFormat::Json,
+                include_raw_thoughts: Some(false),
+            })
+            .expect("audit export");
+        assert_eq!(
+            audit.payload["audit_id"].as_str(),
+            Some(audit.audit_id.as_str())
+        );
+    }
+
+    #[test]
+    fn audit_export_defaults_to_canonical_json_artifact() {
+        let (store, deliberation_id) = seeded_audit_store();
+        let input: ExportReasoningAuditInput = serde_json::from_value(json!({
+            "deliberation_id": deliberation_id,
+            "include_raw_thoughts": false
+        }))
+        .expect("legacy audit input without format");
+
+        let result = serde_json::to_value(store.export_audit(input).expect("JSON audit"))
+            .expect("serialize audit result");
+        assert_eq!(result["format"], json!("json"));
+        assert_eq!(result["content_type"], json!("application/json"));
+        let artifact = result["artifact"].as_str().expect("JSON artifact");
+        let artifact_payload: Value = serde_json::from_str(artifact).expect("valid JSON artifact");
+        assert_eq!(artifact_payload, result["payload"]);
+        assert_eq!(result["audit_id"], result["payload"]["audit_id"]);
+        assert!(result["payload"].get("nodes").is_none());
+        assert!(result["payload"].get("format").is_none());
+        assert!(result["payload"].get("artifact").is_none());
+    }
+
+    #[test]
+    fn markdown_audit_is_complete_sorted_escaped_and_redacted_by_default() {
+        let (store, deliberation_id) = seeded_audit_store();
+        let input: ExportReasoningAuditInput = serde_json::from_value(json!({
+            "deliberation_id": deliberation_id,
+            "format": "markdown"
+        }))
+        .expect("Markdown audit input");
+
+        let result = serde_json::to_value(store.export_audit(input).expect("Markdown audit"))
+            .expect("serialize audit result");
+        assert_eq!(result["format"], json!("markdown"));
+        assert_eq!(
+            result["content_type"],
+            json!("text/markdown; charset=utf-8")
+        );
+        let artifact = result["artifact"].as_str().expect("Markdown artifact");
+        for required in [
+            "# Reasoning Audit",
+            "audit-session",
+            "reasonkit",
+            "GATHER&#95;MORE&#95;EVIDENCE",
+            "## Verification matrix",
+            "verified",
+            "data&#95;deficit",
+            "z-source",
+            "## Assumptions",
+            "unresolved",
+            "critical",
+            "## Quality checkpoints",
+            "checkpoint blocker",
+            "## Pipeline gates",
+            "pipeline blocker",
+            "HEURISTIC OUTPUT",
+            "reasonkit-think/heuristic",
+            "host&#95;agent",
+            "Raw node content omitted",
+        ] {
+            assert!(
+                artifact.contains(required),
+                "missing `{required}`\n{artifact}"
+            );
+        }
+        assert!(artifact.contains("Alpha \\| claim<br>next &lt;tag&gt;"));
+        assert!(artifact.contains("a\\|source"));
+        assert!(artifact.contains("a \\| checkpoint blocker"));
+        assert!(artifact.contains("a \\| pipeline blocker"));
+        assert!(!artifact.contains("RAW_ALPHA_NODE_CONTENT"));
+        assert!(!artifact.contains("RAW_ZETA_NODE_CONTENT"));
+        assert!(
+            artifact.find("assumption-a").expect("assumption-a")
+                < artifact.find("assumption-z").expect("assumption-z")
+        );
+        assert!(
+            artifact.find("checkpoint-a").expect("checkpoint-a")
+                < artifact.find("checkpoint-z").expect("checkpoint-z")
+        );
+        assert!(
+            artifact.find("a-stage").expect("a-stage") < artifact.find("z-stage").expect("z-stage")
+        );
+        assert!(result["payload"].get("nodes").is_none());
+    }
+
+    #[test]
+    fn markdown_audit_includes_sorted_raw_nodes_only_when_requested() {
+        let (store, deliberation_id) = seeded_audit_store();
+        let input: ExportReasoningAuditInput = serde_json::from_value(json!({
+            "deliberation_id": deliberation_id,
+            "format": "markdown",
+            "include_raw_thoughts": true
+        }))
+        .expect("raw Markdown audit input");
+
+        let result = serde_json::to_value(store.export_audit(input).expect("raw Markdown audit"))
+            .expect("serialize audit result");
+        let artifact = result["artifact"].as_str().expect("Markdown artifact");
+        assert!(result["payload"]["nodes"].is_object());
+        assert!(
+            artifact.contains(
+                "RAW&#95;ALPHA&#95;NODE&#95;CONTENT \\| line<br>&lt;script&gt;alert&#40;1&#41;&lt;/script&gt;"
+            )
+        );
+        assert!(artifact.contains("RAW&#95;ZETA&#95;NODE&#95;CONTENT"));
+        assert!(
+            artifact.find("node-a").expect("node-a") < artifact.find("node-z").expect("node-z")
+        );
+    }
+
+    #[test]
+    fn audit_format_rejects_values_outside_json_and_markdown() {
+        let parsed = serde_json::from_value::<ExportReasoningAuditInput>(json!({
+            "deliberation_id": "delib-test",
+            "format": "html"
+        }));
+        assert!(
+            parsed.is_err(),
+            "unsupported formats must fail input parsing"
+        );
     }
 
     #[test]
@@ -15728,6 +17461,7 @@ mod architecture_contract_tests {
                 "reasoning://session/{}/skeleton-phases",
                 started.deliberation_id
             ),
+            ToolPack::Full,
         )
         .expect("phases resource");
         assert_eq!(phases["phase_count"], json!(1));
@@ -15737,6 +17471,7 @@ mod architecture_contract_tests {
                 "reasoning://session/{}/skeleton-phase/{}",
                 started.deliberation_id, phase_id
             ),
+            ToolPack::Full,
         )
         .expect("phase resource");
         assert_eq!(phase["phase"]["state"], json!("MERGED"));
@@ -15744,6 +17479,7 @@ mod architecture_contract_tests {
         let audit = store
             .export_audit(ExportReasoningAuditInput {
                 deliberation_id: started.deliberation_id,
+                format: AuditFormat::Json,
                 include_raw_thoughts: Some(false),
             })
             .expect("audit");
@@ -15838,17 +17574,57 @@ mod architecture_contract_tests {
             RouteDecision::GatherMoreEvidence
         ));
 
+        let rejected = store
+            .set_assumption_status(SetAssumptionStatusInput {
+                deliberation_id: started.deliberation_id.clone(),
+                assumption_id: assumption.assumption.assumption_id.clone(),
+                status: AssumptionStatus::Verified,
+                confidence: Some(0.95),
+                evidence: None,
+                notes: Some("unsupported verification attempt".to_string()),
+            })
+            .expect("unsupported verification remains unresolved");
+        assert!(matches!(
+            rejected.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(rejected.blocking_assumption_ids.len(), 1);
+
+        let still_blocked = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: None,
+            })
+            .expect("consensus remains policy-blocked");
+        assert!(still_blocked.policy_blocked);
+
         let updated = store
             .set_assumption_status(SetAssumptionStatusInput {
                 deliberation_id: started.deliberation_id.clone(),
                 assumption_id: assumption.assumption.assumption_id,
                 status: AssumptionStatus::Verified,
                 confidence: Some(0.95),
-                evidence: None,
-                notes: Some("verified in test".to_string()),
+                evidence: Some(vec![qualifying_tier1_evidence("official-dependency-check")]),
+                notes: Some("verified with qualifying evidence".to_string()),
             })
-            .expect("resolve assumption");
+            .expect("resolve assumption with evidence");
         assert!(updated.blocking_assumption_ids.is_empty());
+
+        store
+            .add_thought_node(AddThoughtNodeInput {
+                deliberation_id: started.deliberation_id.clone(),
+                content:
+                    "Proceed because the official dependency check resolved the critical premise."
+                        .to_string(),
+                parent_node_id: Some(root),
+                edge_kind: Some(GraphEdgeKind::Supports),
+                edge_note: Some("evidence-backed host conclusion".to_string()),
+                tags: None,
+                branch_id: None,
+                add_to_frontier: Some(true),
+            })
+            .expect("add evidence-backed host conclusion");
 
         let unblocked = store
             .consensus(ConsensusAnswerInput {
@@ -16988,14 +18764,14 @@ mod thinking_mode_contract_tests {
     fn native_resource_catalog_includes_modes_and_templates() {
         let resources = native_reasoning_resources();
         assert!(resources.iter().any(|resource| {
-            resource.raw.uri == "reasoning://thinking-modes"
-                && resource.raw.mime_type.as_deref() == Some("application/json")
+            resource.uri == "reasoning://thinking-modes"
+                && resource.mime_type.as_deref() == Some("application/json")
         }));
         let templates = native_reasoning_resource_templates();
         assert!(
             templates
                 .iter()
-                .any(|template| template.raw.uri_template == "reasoning://session/{id}/graph")
+                .any(|template| template.uri_template == "reasoning://session/{id}/graph")
         );
     }
 }
@@ -17522,8 +19298,371 @@ mod add_thought_node_tests {
     }
 }
 
+#[cfg(test)]
+mod tool_pack_contract_tests {
+    use super::*;
+
+    const CORE: &[&str] = &[
+        "add_thought_node",
+        "consensus_answer",
+        "export_reasoning_audit",
+        "get_reasoning_coaching",
+        "reasoning_intent_router",
+        "record_assumption",
+        "run_reasoning_checkpoint",
+        "run_reasonkit_pipeline",
+        "run_thinking_mode",
+        "set_assumption_status",
+        "set_verification_policy",
+        "start_deliberation",
+        "verify_thoughts",
+    ];
+
+    const STANDARD: &[&str] = &[
+        "add_thought_node",
+        "apply_reasoning_pattern",
+        "consensus_answer",
+        "converge_reasoning",
+        "distill_thought_cluster",
+        "evaluate_reasoning_quality",
+        "expand_thoughts",
+        "export_memory_snapshot",
+        "export_reasoning_audit",
+        "get_reasoning_coaching",
+        "get_thinking_history",
+        "link_thoughts",
+        "list_reasoning_resources",
+        "merge_thought_branches",
+        "plan_tool_sequence",
+        "prune_thoughts",
+        "read_reasoning_resource",
+        "reasoning_intent_router",
+        "record_assumption",
+        "refine_thoughts",
+        "replay_reasoning_session",
+        "run_reasoning_checkpoint",
+        "run_reasonkit_pipeline",
+        "run_skeleton_elaboration",
+        "run_thinking_mode",
+        "score_thoughts",
+        "set_assumption_status",
+        "set_reasoning_aliases",
+        "set_scoring_rubric",
+        "set_verification_policy",
+        "start_deliberation",
+        "start_skeleton_of_thought",
+        "verify_thoughts",
+    ];
+
+    const FULL: &[&str] = &[
+        "add_thought_node",
+        "apply_algorithm_template",
+        "apply_reasoning_pattern",
+        "clear_thinking_history",
+        "consensus_answer",
+        "converge_reasoning",
+        "distill_thought_cluster",
+        "evaluate_reasoning_quality",
+        "expand_thoughts",
+        "export_memory_snapshot",
+        "export_reasoning_audit",
+        "get_reasoning_coaching",
+        "get_thinking_history",
+        "link_thoughts",
+        "list_reasoning_resources",
+        "mcts_select_path",
+        "merge_thought_branches",
+        "plan_tool_sequence",
+        "prune_thoughts",
+        "query_failure_memory",
+        "read_reasoning_resource",
+        "reasoning_autopilot",
+        "reasoning_intent_router",
+        "record_assumption",
+        "record_reasoning_action",
+        "record_reasoning_observation",
+        "refine_thoughts",
+        "replay_reasoning_session",
+        "run_reasoning_checkpoint",
+        "run_reasonkit_pipeline",
+        "run_skeleton_elaboration",
+        "run_thinking_mode",
+        "score_thoughts",
+        "sequentialthinking_tools",
+        "set_assumption_status",
+        "set_reasoning_aliases",
+        "set_scoring_rubric",
+        "set_verification_policy",
+        "start_deliberation",
+        "start_skeleton_of_thought",
+        "think_query",
+        "verify_thoughts",
+        "web_research_enqueue",
+        "web_research_fetch",
+        "web_research_task_status",
+        "web_research_triangulate",
+        "web_research_verify",
+    ];
+
+    fn router_names(server: &ThinkServer) -> Vec<String> {
+        server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn tool_pack_members_match_the_adoption_contract() {
+        assert_eq!(ToolPack::Core.members(), CORE);
+        assert_eq!(ToolPack::Standard.members(), STANDARD);
+        assert_eq!(ToolPack::Full.members(), FULL);
+        assert_eq!(ThinkServer::tool_router().list_all().len(), FULL.len());
+        assert!(CORE.iter().all(|tool| STANDARD.contains(tool)));
+        assert!(STANDARD.iter().all(|tool| FULL.contains(tool)));
+    }
+
+    #[test]
+    fn tool_pack_resolution_defaults_and_falls_back_to_core() {
+        assert_eq!(ToolPack::resolve(None), (ToolPack::Core, None));
+        assert_eq!(ToolPack::resolve(Some("")), (ToolPack::Core, None));
+        assert_eq!(ToolPack::resolve(Some("core")), (ToolPack::Core, None));
+        assert_eq!(
+            ToolPack::resolve(Some("standard")),
+            (ToolPack::Standard, None)
+        );
+        assert_eq!(ToolPack::resolve(Some("full")), (ToolPack::Full, None));
+        let (pack, warning) = ToolPack::resolve(Some("everything"));
+        assert_eq!(pack, ToolPack::Core);
+        assert_eq!(
+            warning,
+            Some(
+                "invalid REASONKIT_TOOL_PACK; expected core, standard, or full; using safe core fallback"
+            )
+        );
+    }
+
+    #[test]
+    fn stored_router_advertises_exact_tools_for_each_pack() {
+        let core = ThinkServer::new_with_tool_pack(20, ToolPack::Core);
+        let standard = ThinkServer::new_with_tool_pack(20, ToolPack::Standard);
+        let full = ThinkServer::new_with_tool_pack(20, ToolPack::Full);
+        assert_eq!(router_names(&core), CORE);
+        assert_eq!(router_names(&standard), STANDARD);
+        assert_eq!(router_names(&full), FULL);
+    }
+
+    #[test]
+    fn tool_pack_resource_reports_active_and_exact_memberships() {
+        let resource = tool_pack_resource(ToolPack::Standard);
+        assert_eq!(resource["default"], "core");
+        assert_eq!(resource["active"], "standard");
+        assert_eq!(resource["active_tool_count"], 33);
+        assert_eq!(resource["restart_required"], true);
+        assert_eq!(resource["packs"]["core"]["tools"], json!(CORE));
+        assert_eq!(resource["packs"]["standard"]["tools"], json!(STANDARD));
+        assert_eq!(resource["packs"]["full"]["tools"], json!(FULL));
+    }
+
+    #[test]
+    fn core_guidance_marks_hidden_tools_instead_of_silently_recommending_them() {
+        let server = ThinkServer::new_with_tool_pack(20, ToolPack::Core);
+        let info = server.get_info();
+        let instructions = info.instructions.expect("server instructions");
+        assert!(instructions.contains("active tool pack: core (13 tools)"));
+        assert!(instructions.contains("REASONKIT_TOOL_PACK=full"));
+
+        let prompt = server.sequential_thinking_guidance(Parameters(GuidancePromptInput {
+            problem: Some("small task".to_string()),
+        }));
+        let prompt_json = serde_json::to_value(prompt).expect("prompt json");
+        let prompt_text = prompt_json["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("prompt text");
+        assert!(prompt_text.contains("sequentialthinking_tools requires the full tool pack"));
+        assert!(prompt_text.contains("run_thinking_mode"));
+
+        let modes = thinking_modes_resource(&ReasoningAliases::default(), ToolPack::Core);
+        assert_eq!(modes["active_tool_pack"], "core");
+        for mode in modes["modes"].as_array().expect("mode array") {
+            for tool in mode["primary_tools"].as_array().expect("primary tools") {
+                assert!(CORE.contains(&tool.as_str().expect("tool name")));
+            }
+        }
+        assert_eq!(modes["compatibility_default_tool"], Value::Null);
+    }
+
+    #[test]
+    fn json_tool_results_are_dual_format_and_fail_closed() {
+        let payload = json!({"answer": 42, "status": "ok"});
+        let success = serde_json::to_value(json_tool_success(&payload)).expect("success wire json");
+        assert_eq!(success["structuredContent"], payload);
+        assert_eq!(success["isError"], false);
+        let success_text = success["content"][0]["text"]
+            .as_str()
+            .expect("success text");
+        assert_eq!(
+            serde_json::from_str::<Value>(success_text).unwrap(),
+            payload
+        );
+
+        let failure = serde_json::to_value(json_tool_error(&payload)).expect("error wire json");
+        assert_eq!(failure["structuredContent"], payload);
+        assert_eq!(failure["isError"], true);
+        let failure_text = failure["content"][0]["text"].as_str().expect("error text");
+        assert_eq!(
+            serde_json::from_str::<Value>(failure_text).unwrap(),
+            payload
+        );
+
+        struct BrokenSerialize;
+        impl Serialize for BrokenSerialize {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom(
+                    "intentional serialization failure",
+                ))
+            }
+        }
+
+        let broken =
+            serde_json::to_value(json_tool_success(&BrokenSerialize)).expect("fallback wire json");
+        assert_eq!(broken["isError"], true);
+        assert_eq!(broken["structuredContent"]["code"], "serialization_error");
+        let broken_text = broken["content"][0]["text"]
+            .as_str()
+            .expect("fallback text");
+        assert_eq!(
+            serde_json::from_str::<Value>(broken_text).unwrap(),
+            broken["structuredContent"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod cli_contract_tests {
+    use super::*;
+
+    #[test]
+    fn cli_actions_preserve_stdio_default_and_reject_unknown_arguments() {
+        assert_eq!(parse_cli_action(&[]).unwrap(), CliAction::ServeStdio);
+        assert_eq!(
+            parse_cli_action(&["--version".to_string()]).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_cli_action(&["--help".to_string()]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_action(&["doctor".to_string(), "--json".to_string()]).unwrap(),
+            CliAction::DoctorJson
+        );
+        assert!(parse_cli_action(&["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn doctor_report_is_pack_aware_and_exposes_no_secret_values() {
+        let report = doctor_report(Some("standard"), BackendMode::resolve(None));
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(report["transport"], "stdio");
+        assert_eq!(report["active_tool_pack"], "standard");
+        assert_eq!(report["tool_count"], 33);
+        assert_eq!(report["semantic_engine"], "host_agent");
+        assert_eq!(report["backend_mode"], "agent");
+        assert_eq!(report["external_provider_bound"], false);
+        assert_eq!(report["retrieval_provider_bound"], false);
+        let rendered = serde_json::to_string(&report).expect("doctor JSON");
+        for forbidden in ["TOKEN", "API_KEY", "BEARER", "password"] {
+            assert!(!rendered.contains(forbidden));
+        }
+
+        let fallback = doctor_report(Some("misspelled"), BackendMode::resolve(None));
+        assert_eq!(fallback["status"], "warning");
+        assert_eq!(fallback["active_tool_pack"], "core");
+        assert_eq!(fallback["tool_count"], 13);
+        assert!(
+            fallback["warnings"][0]
+                .as_str()
+                .expect("warning")
+                .contains("invalid REASONKIT_TOOL_PACK")
+        );
+    }
+
+    #[test]
+    fn doctor_report_accepts_unset_and_agent_backend_modes() {
+        for raw_backend_mode in [None, Some("agent")] {
+            let report = doctor_report(None, BackendMode::resolve(raw_backend_mode));
+            assert_eq!(report["status"], "ok");
+            assert_eq!(report["backend_mode"], "agent");
+            assert_eq!(report["external_provider_bound"], false);
+            assert_eq!(report["warnings"], json!([]));
+        }
+    }
+
+    #[test]
+    fn doctor_report_warns_and_falls_back_for_invalid_backend_mode_without_echoing_it() {
+        let invalid = "external-with-secret-7f3a9c";
+        let report = doctor_report(None, BackendMode::resolve(Some(invalid)));
+
+        assert_eq!(report["status"], "warning");
+        assert_eq!(report["backend_mode"], "agent");
+        assert_eq!(report["external_provider_bound"], false);
+        assert!(
+            report["warnings"][0]
+                .as_str()
+                .expect("warning")
+                .contains("invalid BACKEND_MODE")
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains(invalid));
+    }
+
+    #[test]
+    fn doctor_report_warns_and_falls_back_when_external_provider_is_unbound() {
+        let report = doctor_report(None, BackendMode::resolve(Some("external")));
+
+        assert_eq!(report["status"], "warning");
+        assert_eq!(report["backend_mode"], "agent");
+        assert_eq!(report["external_provider_bound"], false);
+        assert!(
+            report["warnings"][0]
+                .as_str()
+                .expect("warning")
+                .contains("no external provider is bound")
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match parse_cli_action(&args).map_err(anyhow::Error::msg)? {
+        CliAction::Version => {
+            println!("reasonkit-think-mcp {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Help => {
+            println!("{CLI_HELP}");
+            return Ok(());
+        }
+        CliAction::DoctorJson => {
+            let configured_pack = std::env::var("REASONKIT_TOOL_PACK").ok();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doctor_report(
+                    configured_pack.as_deref(),
+                    BackendMode::resolve_env()
+                ))?
+            );
+            return Ok(());
+        }
+        CliAction::ServeStdio => {}
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -17553,47 +19692,48 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod reasoning_loop_integration_tests {
     use super::*;
-    use reasonkit_mem::storage::hot::HotMemoryEntry;
     use tokio::runtime::Runtime;
 
     #[test]
-    fn test_reasoning_loop_with_think_query() {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            // Initialize ThinkServer
-            let server = ThinkServer::new(100);
-
-            // 1. Add some entries to the hot cache directly (simulating prior thoughts being encoded)
-            let cache = &server.hot_memory;
-            let entry = HotMemoryEntry::new(
-                uuid::Uuid::new_v4(),
-                "Hot cache is blazing fast".to_string(),
-                vec![0.5; 1536],
-                serde_json::json!({"test": true}),
-            );
-            cache.put(entry.clone()).await.expect("hot cache put");
-
-            // 2. Test the think_query fast-path API
-            let query_input = ThinkQueryInput {
+    fn think_query_fails_closed_without_a_bound_provider() {
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let server = ThinkServer::new_with_tool_pack(100, ToolPack::Full);
+            let query_res = server.think_query(Parameters(ThinkQueryInput {
                 query: "fast cache".to_string(),
                 query_embedding: Some(vec![0.5; 1536]),
                 limit: Some(5),
                 min_score: Some(0.1),
-            };
+            }));
 
-            let query_res = server.think_query(Parameters(query_input));
-            assert_ne!(query_res.is_error, Some(true), "think_query should succeed");
-
-            let value = serde_json::to_value(&query_res).expect("result json");
-            let text = value["content"][0]["text"].as_str().expect("text payload");
-            let json_val = serde_json::from_str::<serde_json::Value>(text).unwrap();
-            let results = json_val.get("results").unwrap().as_array().unwrap();
-            assert!(!results.is_empty(), "Expected results from think_query");
-            let first_result = results[0].as_object().unwrap();
+            assert_eq!(query_res.is_error, Some(true));
+            let value = serde_json::to_value(query_res).expect("result json");
             assert_eq!(
-                first_result.get("content").unwrap().as_str().unwrap(),
-                "Hot cache is blazing fast"
+                value["structuredContent"]["code"],
+                "experimental_memory_unavailable"
             );
+            assert_eq!(value["structuredContent"]["retryable"], false);
+            assert!(
+                value["structuredContent"]["error"]
+                    .as_str()
+                    .expect("error message")
+                    .contains("no retrieval was performed")
+            );
+            let text = value["content"][0]["text"].as_str().expect("text payload");
+            assert_eq!(
+                serde_json::from_str::<Value>(text).expect("text JSON"),
+                value["structuredContent"]
+            );
+
+            let description = server
+                .tool_router
+                .list_all()
+                .into_iter()
+                .find(|tool| tool.name == "think_query")
+                .expect("think_query route")
+                .description
+                .expect("think_query description");
+            assert!(description.contains("unavailable"));
         });
     }
 }

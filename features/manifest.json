@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "runtimeTruthOrder": [
+    "source and tests",
+    "evals/tool-packs.json",
+    "feature planning records"
+  ],
+  "records": [
+    {
+      "id": "T1-1A",
+      "path": "features/done/T1-1A-phase-1-complete.md",
+      "record_state": "done"
+    },
+    {
+      "id": "T1-1B",
+      "path": "features/done/T1-1B-semantic-scoring-rubric.md",
+      "record_state": "done"
+    },
+    {
+      "id": "T1-1C",
+      "path": "features/todo/T1-1C-embedding-diversity-pruning.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T2-2A",
+      "path": "features/todo/T2-2A-algorithm-of-thoughts-aot.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T2-2B",
+      "path": "features/done/T2-2B-skeleton-of-thoughts-sot.md",
+      "record_state": "done"
+    },
+    {
+      "id": "T2-2C",
+      "path": "features/todo/T2-2C-mcts-deliberation.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T2-2D",
+      "path": "features/todo/T2-2D-reflexion-self-refine.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T2-2E",
+      "path": "features/todo/T2-2E-react-tool-augmented-reasoning.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T2-2F",
+      "path": "features/todo/T2-2F-rubber-duck-articulation.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T3-3A",
+      "path": "features/done/T3-3A-meta-cognition-tool.md",
+      "record_state": "done"
+    },
+    {
+      "id": "T3-3B",
+      "path": "features/todo/T3-3B-adversarial-deliberation.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T3-3C",
+      "path": "features/todo/T3-3C-socratic-questioning-engine.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T4-4A",
+      "path": "features/todo/T4-4A-bayesian-confidence-propagation.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T4-4B",
+      "path": "features/todo/T4-4B-uncertainty-quantification-tags.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T5-5A",
+      "path": "features/done/T5-5A-new-edge-types.md",
+      "record_state": "done"
+    },
+    {
+      "id": "T5-5B",
+      "path": "features/todo/T5-5B-pagerank-importance-propagation.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T6-6A",
+      "path": "features/todo/T6-6A-cross-session-pattern-extraction.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T6-6B",
+      "path": "features/todo/T6-6B-failure-mode-memory.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P01",
+      "path": "features/todo/T7-P01-pipeline-constraint-mapping.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P02",
+      "path": "features/todo/T7-P02-pipeline-diverse-framing.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P03",
+      "path": "features/todo/T7-P03-pipeline-hypothesis-generation.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P04",
+      "path": "features/todo/T7-P04-pipeline-evidence-gathering.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P05",
+      "path": "features/todo/T7-P05-pipeline-tradeoff-analysis.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P06",
+      "path": "features/todo/T7-P06-pipeline-adversarial-challenge.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P07",
+      "path": "features/todo/T7-P07-pipeline-synthesis.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P08",
+      "path": "features/todo/T7-P08-pipeline-verification.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P09",
+      "path": "features/todo/T7-P09-pipeline-metacognitive-review.md",
+      "record_state": "todo"
+    },
+    {
+      "id": "T7-P10",
+      "path": "features/todo/T7-P10-pipeline-confidence-routing.md",
+      "record_state": "todo"
+    }
+  ]
+}

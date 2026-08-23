@@ -1,0 +1,55 @@
+name: Feature request
+description: Propose a user outcome or auditable contract improvement.
+title: "feat: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What user problem cannot be solved with the current contract?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired user flow
+      description: Show the smallest useful request-to-audit path.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence and failure boundary
+      description: What must be supplied, and when must the server stop or fail closed?
+    validations:
+      required: true
+  - type: dropdown
+    id: tool_pack
+    attributes:
+      label: Narrowest justified tool pack
+      options:
+        - core
+        - standard
+        - full compatibility only
+        - no new tool
+        - unsure
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Existing tools and alternatives
+      description: Explain why composition of current tools is insufficient.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Contract checks
+      options:
+        - label: The proposal does not claim access to hidden chain of thought.
+          required: true
+        - label: Model-backed or retrieval-backed behavior has an explicit provider boundary.
+          required: true
+        - label: I checked features/manifest.json for an overlapping planning record.
+          required: true

@@ -211,7 +211,7 @@ sequenceDiagram
   Client->>MCP: run_reasoning_checkpoint / converge_reasoning
   MCP->>Deliberation: gate convergence on assumptions, verification, quality
   Client->>MCP: run_reasonkit_pipeline
-  MCP->>Skills: emit selected heuristic stage markers
+  MCP->>Skills: emit structured stage contracts, gates, blockers, and agent tasks
   Client->>MCP: consensus_answer
   MCP-->>Client: answer + heuristic confidence + route + analysis metadata
 ```
@@ -256,7 +256,11 @@ Mandatory checks before `consensus_answer` success:
 ## Operational Resources
 
 - `reasoning://thinking-modes` reports the public Thinking Mode catalog and
-  compatibility mapping for clients.
+  compatibility mapping filtered to the active tool pack.
+- `reasoning://config/tool-packs` reports the startup-fixed `core`, `standard`,
+  or `full` router surface, exact membership, and the full-pack compatibility
+  rollback. The default core router exposes 13 of 47 registered routes; rmcp's
+  stored `ToolRouter` rejects disabled routes as well as hiding them from list.
 - `reasoning://config/providers` reports active heuristic mode, provider
   boundaries, required environment variables, and unavailable modes without
   leaking configured endpoint URLs.
@@ -277,6 +281,19 @@ Mandatory checks before `consensus_answer` success:
 - `reasoning://schemas/{name}` reports Vertex/Gemini-compatible JSON schemas for
   tools and resources.
 
+`doctor --json` treats an unset or `agent` `BACKEND_MODE` as healthy. Invalid
+values and the reserved `external` mode produce a secret-free warning and use
+the safe `agent` fallback because no external provider is bound.
+
+Successful results and handler-generated application errors returned through
+ReasonKit's common result helpers use MCP dual-format JSON: the same value is
+returned as `structuredContent` and as a pretty JSON text block for legacy
+clients. Protocol errors emitted by rmcp before a handler runs, including
+argument-deserialization failures, remain framework-generated text errors.
+The full-pack `think_query` name remains discoverable for compatibility, but
+returns `experimental_memory_unavailable` until a production ingestion and
+retrieval provider is explicitly bound; it never simulates a search.
+
 ## Security Controls
 
 - Existing prompt-injection scan/redaction remains enabled.
@@ -288,4 +305,5 @@ Mandatory checks before `consensus_answer` success:
 
 - Keep v1 tools stable and available.
 - New tools are additive; no breaking rename.
-- Documented protocol contract in `docs/research/SOURCES.md` and per-tool docs.
+- Documented protocol and ecosystem decisions in `docs/MCP_STACK_RESEARCH.md`
+  and per-tool docs.
