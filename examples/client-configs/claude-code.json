@@ -1,10 +1,7 @@
 {
   "reasonkit-think": {
     "type": "stdio",
-    "command": "/absolute/path/to/reasonkit-think-mcp",
-    "args": [],
-    "env": {
-      "TMPDIR": "/tmp"
-    }
+    "command": "reasonkit-think-mcp",
+    "args": []
   }
 }

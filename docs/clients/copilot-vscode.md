@@ -1,74 +1,61 @@
-# Client Setup: Copilot CLI and VS Code (including Insiders)
+# Client Setup: Copilot CLI and VS Code
 
 ## Official references
 
-- https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers
-- https://docs.github.com/en/copilot/concepts/context/mcp
-- https://code.visualstudio.com/docs/copilot/customization/mcp-servers
-- https://code.visualstudio.com/docs/copilot/reference/mcp-configuration
+- <https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers>
+- <https://docs.github.com/en/copilot/concepts/context/mcp>
+- <https://code.visualstudio.com/docs/copilot/customization/mcp-servers>
+- <https://code.visualstudio.com/docs/copilot/reference/mcp-configuration>
 
-## Status
+## Register in Copilot CLI
 
-- Confidence: High (official GitHub and VS Code docs found).
+Install the release-candidate checkout on `PATH` as described in the root
+README, then register the local server:
 
-## Integration notes
+```sh
+copilot mcp add reasonkit-think -- reasonkit-think-mcp
+copilot mcp get reasonkit-think
+```
 
-- Configure local stdio MCP server in Copilot CLI and VS Code MCP settings.
-- Ensure workspace trust before enabling server.
-- Use the absolute path to the built release binary, usually
-  `/path/to/reasonkit-think/target/release/reasonkit-think-mcp`.
-
-### Copilot CLI example (`~/.copilot/mcp-config.json` or workspace `.mcp.json`)
+The equivalent `.mcp.json` entry is:
 
 ```json
 {
   "mcpServers": {
     "reasonkit-think": {
       "type": "local",
-      "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
+      "command": "reasonkit-think-mcp",
       "args": [],
-      "env": { "TMPDIR": "/tmp" },
       "tools": ["*"]
     }
   }
 }
 ```
 
-### VS Code / VS Code Insiders example (`mcp.json`)
+## Register in VS Code
 
-VS Code stores MCP servers under the top-level `servers` key.
+VS Code stores MCP servers under the top-level `servers` key:
 
 ```json
 {
   "servers": {
     "reasonkit-think": {
       "type": "stdio",
-      "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
-      "args": [],
-      "env": { "TMPDIR": "/tmp" }
+      "command": "reasonkit-think-mcp",
+      "args": []
     }
   }
 }
 ```
 
-Multi-client reference: root `README.md`.
+The default `core` pack exposes exactly 13 tools. Set
+`REASONKIT_TOOL_PACK=full` only as the 47-tool compatibility escape hatch.
 
-## Verification checklist
+## Verify
 
-- server added and trusted
-- tools visible in MCP panel
-- prompts visible in MCP panel
-- reasoning resources accessible through `list_reasoning_resources` and `read_reasoning_resource`
-- `./scripts/client_compat_check.py` reports `status: "ok"`
+- The server is trusted and connected.
+- Tool discovery returns exactly 13 tools under the default pack.
+- The Auto → evidence → checkpoint/decision → audit path completes.
 
-## Troubleshooting
-
-If Copilot reports `spawn ... ENOENT` or `Failed to connect to MCP server "reasonkit-think"`, the configured binary path does not exist or is not executable. Rebuild and verify:
-
-```bash
-cd /path/to/reasonkit-think
-export CARGO_TARGET_DIR="$PWD/target"
-cargo build --release
-./scripts/client_compat_check.py
-copilot mcp get reasonkit-think
-```
+If startup reports `ENOENT` or an executable error, run
+`command -v reasonkit-think-mcp` in the environment that launches the client.

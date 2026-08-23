@@ -2,35 +2,40 @@
 
 ## Primary references
 
-- https://platform.claude.com/docs/en/agents-and-tools/mcp-connector
-- https://modelcontextprotocol.io/docs/develop/connect-local-servers
+- <https://code.claude.com/docs/en/mcp>
+- <https://modelcontextprotocol.io/docs/develop/connect-local-servers>
 
-## Status
+## Register
 
-- Confidence: Medium-high (MCP connector + MCP standard docs).
+Install the release-candidate checkout on `PATH` as described in the root
+README, then register the stdio server:
 
-## Integration notes
+```sh
+claude mcp add --scope user reasonkit-think -- reasonkit-think-mcp
+claude mcp get reasonkit-think
+```
 
-- Prefer local stdio server registration first.
-- Use debug mode if handshake fails.
-
-### Example (`~/.claude.json` → `mcpServers` entry)
-
-Merge this object into the existing `mcpServers` map (do not duplicate the outer key):
+The equivalent `mcpServers` entry is:
 
 ```json
-"reasonkit-think": {
-  "type": "stdio",
-  "command": "/ABSOLUTE/PATH/TO/reasonkit-think-mcp",
-  "args": [],
-  "env": { "TMPDIR": "/tmp" }
+{
+  "reasonkit-think": {
+    "type": "stdio",
+    "command": "reasonkit-think-mcp",
+    "args": []
+  }
 }
 ```
 
-Multi-client reference: root `README.md`.
+The default `core` pack exposes the 13-tool audited decision path. Set
+`REASONKIT_TOOL_PACK=full` on this server only as a compatibility escape hatch
+for a client that requires the complete 47-tool legacy inventory.
 
-## Verification checklist
+## Verify
 
-- Server initializes successfully.
-- Tools and prompt are discovered.
-- Deliberation flow returns expected JSON outputs.
+- The server initializes without text on stdout before the MCP handshake.
+- Claude discovers 13 tools under the default pack.
+- The Auto → evidence → checkpoint/decision → audit path completes.
+
+If startup reports an executable error, run
+`command -v reasonkit-think-mcp` in the environment that launches Claude Code.

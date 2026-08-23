@@ -2,11 +2,8 @@
   "mcpServers": {
     "reasonkit-think": {
       "type": "local",
-      "command": "/absolute/path/to/reasonkit-think-mcp",
+      "command": "reasonkit-think-mcp",
       "args": [],
-      "env": {
-        "TMPDIR": "/tmp"
-      },
       "tools": ["*"]
     }
   }
