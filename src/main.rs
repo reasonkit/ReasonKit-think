@@ -2197,7 +2197,7 @@ exactly what weights are active after normalization."
             Ok(out) => {
                 let persist_error = self.save_state().err();
                 if out.policy_blocked {
-                    json_tool_error(&out)
+                    consensus_blocked_tool_result(&out)
                 } else if let Some(err) = persist_error {
                     json_tool_error(&ErrorEnvelope::new("persistence_error", err, true))
                 } else {
@@ -3523,17 +3523,17 @@ impl DeliberationStore {
             }
         }
 
-        let criticality = input
-            .criticality
-            .unwrap_or_else(|| assumption_criticality_from_text(&text, input.critical));
+        let criticality = match (input.criticality, input.critical) {
+            (_, Some(true)) => AssumptionCriticality::Critical,
+            (Some(criticality), _) => criticality,
+            (None, critical) => assumption_criticality_from_text(&text, critical),
+        };
         let now = chrono::Utc::now().to_rfc3339();
         let policy = session.verification_policy.clone();
         let evaluated_status = evaluate_claim_status(
             &input.evidence,
             &policy,
-            input
-                .critical
-                .unwrap_or(matches!(criticality, AssumptionCriticality::Critical)),
+            matches!(criticality, AssumptionCriticality::Critical),
         );
         let status = match input.status {
             Some(AssumptionStatus::Verified) => {
@@ -5083,9 +5083,10 @@ impl DeliberationStore {
     fn consensus(&mut self, input: ConsensusAnswerInput) -> Result<ConsensusAnswerResult, String> {
         let session = self.get_mut(&input.deliberation_id)?;
         let method = input.method.unwrap_or(ConsensusMethod::SelfConsistency);
-        if let Some(policy) = input.policy_override {
-            session.verification_policy = policy.normalize();
-        }
+        let policy = input
+            .policy_override
+            .unwrap_or_else(|| session.verification_policy.clone())
+            .normalize();
         let analysis = heuristic_metadata("consensus_route_heuristic", session.frontier.clone());
 
         let mut ranked = session
@@ -5123,14 +5124,27 @@ impl DeliberationStore {
             .any(|e| e.critical && !matches!(e.status, VerificationStatus::Verified));
         let blocking_assumptions = blocking_assumption_ids(session);
         let assumption_blocked = !blocking_assumptions.is_empty();
+        let authorship = session_authorship(session);
+        let authorship_blocked = authorship.frontier_scaffold_only
+            || (authorship.scaffold_nodes > 0 && authorship.agent_authored == 0);
+        let pipeline_blocked = session
+            .stage_findings
+            .iter()
+            .any(|finding| !finding.gate_passed);
+        let checkpoint_blocked = session
+            .checkpoints
+            .last()
+            .is_some_and(|checkpoint| !checkpoint.blocking_gaps.is_empty());
+        let governance_blocked = authorship_blocked || pipeline_blocked || checkpoint_blocked;
 
-        let route_decision = if critical_unresolved || unresolved > 0 || assumption_blocked {
-            RouteDecision::GatherMoreEvidence
-        } else if matches!(session.profile, ReasoningProfile::Paranoid) {
-            RouteDecision::ProceedWithCaveats
-        } else {
-            RouteDecision::Proceed
-        };
+        let route_decision =
+            if critical_unresolved || unresolved > 0 || assumption_blocked || governance_blocked {
+                RouteDecision::GatherMoreEvidence
+            } else if matches!(session.profile, ReasoningProfile::Paranoid) {
+                RouteDecision::ProceedWithCaveats
+            } else {
+                RouteDecision::Proceed
+            };
         session.route_decision = Some(route_decision);
 
         let confidence =
@@ -5142,10 +5156,9 @@ impl DeliberationStore {
             blocking_assumptions.len()
         );
 
-        let policy_blocked = (critical_unresolved || assumption_blocked)
-            && session
-                .verification_policy
-                .fail_closed_on_critical_unresolved;
+        let policy_blocked = ((critical_unresolved || assumption_blocked)
+            && policy.fail_closed_on_critical_unresolved)
+            || governance_blocked;
         session.record_analysis(analysis.clone());
 
         Ok(ConsensusAnswerResult {
@@ -7754,6 +7767,15 @@ fn markdown_table_cell(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('|', "\\|")
+        .replace('!', "&#33;")
+        .replace('[', "&#91;")
+        .replace(']', "&#93;")
+        .replace('(', "&#40;")
+        .replace(')', "&#41;")
+        .replace('*', "&#42;")
+        .replace('_', "&#95;")
+        .replace('`', "&#96;")
+        .replace('~', "&#126;")
         .replace('\n', "<br>")
 }
 
@@ -9650,6 +9672,18 @@ fn json_tool_success<T: Serialize>(data: &T) -> CallToolResult {
 
 fn json_tool_error<T: Serialize>(data: &T) -> CallToolResult {
     json_tool_result(data, true)
+}
+
+fn consensus_blocked_tool_result(result: &ConsensusAnswerResult) -> CallToolResult {
+    json_tool_error(&json!({
+        "code": "consensus_blocked",
+        "error": "consensus is blocked by unresolved governance gates",
+        "retryable": false,
+        "deliberation_id": result.deliberation_id,
+        "route_decision": result.route_decision,
+        "policy_blocked": true,
+        "recommended_action": "resolve the reported evidence, assumption, authorship, pipeline, or checkpoint blockers before requesting consensus again",
+    }))
 }
 
 fn json_tool_result<T: Serialize>(data: &T, is_error: bool) -> CallToolResult {
@@ -16342,6 +16376,143 @@ mod architecture_contract_tests {
     }
 
     #[test]
+    fn conflicting_assumption_criticality_cannot_bypass_governance() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("assumption-criticality-conflict".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Do not downgrade an explicitly critical assumption".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+
+        let recorded = store
+            .record_assumption(RecordAssumptionInput {
+                deliberation_id: started.deliberation_id.clone(),
+                text: "Deployment safety must be established".to_string(),
+                source_node_ids: Vec::new(),
+                confidence: Some(0.99),
+                criticality: Some(AssumptionCriticality::Medium),
+                critical: Some(true),
+                status: Some(AssumptionStatus::Verified),
+                verifiable: Some(true),
+                depends_on: Vec::new(),
+                invalidates: Vec::new(),
+                evidence: Vec::new(),
+                notes: Some("conflicting caller fields".to_string()),
+            })
+            .expect("record conflicting criticality input");
+
+        assert!(matches!(
+            recorded.assumption.criticality,
+            AssumptionCriticality::Critical
+        ));
+        assert!(matches!(
+            recorded.assumption.status,
+            AssumptionStatus::Unresolved
+        ));
+        assert_eq!(recorded.blocking_assumption_ids.len(), 1);
+
+        let checkpoint = store
+            .run_reasoning_checkpoint(RunReasoningCheckpointInput {
+                deliberation_id: started.deliberation_id.clone(),
+                label: Some("criticality conflict gate".to_string()),
+                fail_threshold: Some(0.0),
+            })
+            .expect("checkpoint");
+        assert!(matches!(
+            checkpoint.checkpoint.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+        assert!(!checkpoint.checkpoint.blocking_gaps.is_empty());
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id,
+                method: None,
+                policy_override: None,
+            })
+            .expect("blocked consensus result");
+        assert!(consensus.policy_blocked);
+        assert!(matches!(
+            consensus.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+    }
+
+    #[test]
+    fn consensus_blocks_scaffold_only_frontiers_without_persisting_override() {
+        let mut store = DeliberationStore::new(64);
+        let started = store.start(StartDeliberationInput {
+            session_id: Some("scaffold-consensus-gate".to_string()),
+            mode: Some(ReasoningMode::Reasonkit),
+            goal: "Require agent-authored reasoning before consensus".to_string(),
+            constraints: None,
+            profile: Some(ReasoningProfile::Balanced),
+            limits: None,
+            verification_policy: None,
+        });
+        let root = store
+            .get(&started.deliberation_id)
+            .and_then(|session| session.frontier.first())
+            .cloned()
+            .expect("root");
+        store
+            .expand(ExpandThoughtsInput {
+                deliberation_id: started.deliberation_id.clone(),
+                from_node_ids: vec![root],
+                strategy: Some(ExpandStrategy::Diverse),
+                count: Some(2),
+            })
+            .expect("create scaffold-only frontier");
+
+        let consensus = store
+            .consensus(ConsensusAnswerInput {
+                deliberation_id: started.deliberation_id.clone(),
+                method: None,
+                policy_override: Some(verification_policy_from_text("relaxed")),
+            })
+            .expect("consensus returns a blocked result");
+
+        assert!(consensus.policy_blocked);
+        assert!(matches!(
+            consensus.route_decision,
+            RouteDecision::GatherMoreEvidence
+        ));
+        let session = store.get(&started.deliberation_id).expect("session");
+        assert!(
+            session
+                .verification_policy
+                .fail_closed_on_critical_unresolved
+        );
+
+        let wire = serde_json::to_value(consensus_blocked_tool_result(&consensus))
+            .expect("blocked consensus wire result");
+        assert_eq!(wire["isError"], true);
+        assert_eq!(wire["structuredContent"]["code"], "consensus_blocked");
+        let rendered = serde_json::to_string(&wire).expect("wire JSON");
+        assert!(!rendered.contains("final_answer"));
+        assert!(!rendered.contains("Require agent-authored reasoning before consensus"));
+    }
+
+    #[test]
+    fn markdown_table_cells_neutralize_active_markdown() {
+        let escaped = markdown_table_cell(
+            "![pixel](https://attacker.invalid/audit.png) [click](https://attacker.invalid) `code` *bold* _under_",
+        );
+        for active in ["![", "](", "`code`", "*bold*", "_under_"] {
+            assert!(
+                !escaped.contains(active),
+                "active Markdown remained: {active}"
+            );
+        }
+        assert!(escaped.contains("&#33;&#91;pixel&#93;&#40;"));
+        assert!(escaped.contains("&#96;code&#96;"));
+    }
+
+    #[test]
     fn verified_assumptions_require_qualifying_evidence() {
         let mut store = DeliberationStore::new(64);
         let started = store.start(StartDeliberationInput {
@@ -16621,10 +16792,10 @@ mod architecture_contract_tests {
             "# Reasoning Audit",
             "audit-session",
             "reasonkit",
-            "GATHER_MORE_EVIDENCE",
+            "GATHER&#95;MORE&#95;EVIDENCE",
             "## Verification matrix",
             "verified",
-            "data_deficit",
+            "data&#95;deficit",
             "z-source",
             "## Assumptions",
             "unresolved",
@@ -16635,7 +16806,7 @@ mod architecture_contract_tests {
             "pipeline blocker",
             "HEURISTIC OUTPUT",
             "reasonkit-think/heuristic",
-            "host_agent",
+            "host&#95;agent",
             "Raw node content omitted",
         ] {
             assert!(
@@ -16679,10 +16850,10 @@ mod architecture_contract_tests {
         assert!(result["payload"]["nodes"].is_object());
         assert!(
             artifact.contains(
-                "RAW_ALPHA_NODE_CONTENT \\| line<br>&lt;script&gt;alert(1)&lt;/script&gt;"
+                "RAW&#95;ALPHA&#95;NODE&#95;CONTENT \\| line<br>&lt;script&gt;alert&#40;1&#41;&lt;/script&gt;"
             )
         );
-        assert!(artifact.contains("RAW_ZETA_NODE_CONTENT"));
+        assert!(artifact.contains("RAW&#95;ZETA&#95;NODE&#95;CONTENT"));
         assert!(
             artifact.find("node-a").expect("node-a") < artifact.find("node-z").expect("node-z")
         );
