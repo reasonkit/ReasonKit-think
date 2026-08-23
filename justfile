@@ -31,7 +31,10 @@ dist-check:
     @test "$(dist --version)" = "cargo-dist 0.32.0"
     @dist manifest --artifacts=local --output-format=json --no-local-paths > /dev/null
 
-ci: check eval audit package-check registry-check dist-check
+dist-host-check: dist-check
+    dist build --artifacts=host
+
+ci: check eval audit package-check registry-check dist-check dist-host-check
 
 fmt:
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ justfile_directory() }}/target}" cargo fmt

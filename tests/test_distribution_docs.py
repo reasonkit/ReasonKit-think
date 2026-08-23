@@ -142,6 +142,22 @@ class DistributionDocsTests(unittest.TestCase):
         self.assertEqual(config["dist"]["hosting"], ["github"])
         self.assertFalse((ROOT / ".github" / "workflows" / "release.yml").exists())
 
+    def test_cargo_dist_has_a_buildable_release_profile_and_host_gate(self) -> None:
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            cargo["profile"]["dist"],
+            {"inherits": "release", "lto": "thin"},
+        )
+
+        justfile = (ROOT / "justfile").read_text(encoding="utf-8")
+        self.assertIn("dist-host-check:", justfile)
+        self.assertIn("dist build --artifacts=host", justfile)
+
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("dist build --artifacts=host", workflow)
+
     @unittest.skipUnless(shutil.which("dist"), "cargo-dist is not installed")
     def test_cargo_dist_manifest_needs_no_generated_workflow(self) -> None:
         result = subprocess.run(

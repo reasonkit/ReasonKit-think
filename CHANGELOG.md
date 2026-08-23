@@ -49,3 +49,5 @@ All notable changes to ReasonKit Think are documented here.
 - Added deterministic protocol, pack, eight-check adversarial governance,
   packaging, Registry, cargo-dist, and dependency-audit gates for CI and local
   release checks.
+- Added the cargo-dist release profile and a real host-artifact build gate so
+  distribution validation cannot pass while archive production is broken.

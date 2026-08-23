@@ -39,6 +39,8 @@ jobs:
         run: cargo install cargo-dist --version 0.32.0 --locked
       - name: Validate configuration-only cargo-dist manifest
         run: dist manifest --artifacts=local --output-format=json --no-local-paths
+      - name: Build cargo-dist host artifacts
+        run: dist build --artifacts=host
       - name: Build release
         run: cargo build --release
       - name: Full-pack smoke test (stdio MCP)
