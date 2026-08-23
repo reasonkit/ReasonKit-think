@@ -4,6 +4,12 @@ All notable changes to ReasonKit Think are documented here.
 
 ## Unreleased
 
+- Upgraded the official Rust MCP SDK from `rmcp` 1.6.0 to 3.1.4 while keeping
+  the server stdio-only and extending negotiation checks through MCP 2026-07-28.
+- Added startup-fixed `core` (13, default), `standard` (33), and `full` (47)
+  tool packs with a full-pack compatibility rollback and pack-aware guidance.
+- Added `reasoning://config/tool-packs` and dual text plus
+  `structuredContent` JSON tool responses.
 - Added `run_thinking_mode` as the recommended user-facing entry point for Auto,
   Quick, Explore, Map, Sketch, and Test workflows.
 - Added native MCP resource discovery/read support for `reasoning://thinking-modes`

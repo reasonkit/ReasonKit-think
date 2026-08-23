@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rmcp::handler::server::{router::prompt::PromptRouter, wrapper::Parameters};
+use rmcp::handler::server::{
+    router::{prompt::PromptRouter, tool::ToolRouter},
+    wrapper::Parameters,
+};
 use rmcp::{
     ErrorData as McpError, RoleServer,
     model::*,
@@ -38,6 +41,174 @@ const MAX_HISTORY_LIMIT: usize = 500;
 const REDACTION: &str = "[redacted: possible prompt-injection text]";
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const CORE_TOOL_NAMES: &[&str] = &[
+    "add_thought_node",
+    "consensus_answer",
+    "export_reasoning_audit",
+    "get_reasoning_coaching",
+    "reasoning_intent_router",
+    "record_assumption",
+    "run_reasoning_checkpoint",
+    "run_reasonkit_pipeline",
+    "run_thinking_mode",
+    "set_assumption_status",
+    "set_verification_policy",
+    "start_deliberation",
+    "verify_thoughts",
+];
+
+const STANDARD_TOOL_NAMES: &[&str] = &[
+    "add_thought_node",
+    "apply_reasoning_pattern",
+    "consensus_answer",
+    "converge_reasoning",
+    "distill_thought_cluster",
+    "evaluate_reasoning_quality",
+    "expand_thoughts",
+    "export_memory_snapshot",
+    "export_reasoning_audit",
+    "get_reasoning_coaching",
+    "get_thinking_history",
+    "link_thoughts",
+    "list_reasoning_resources",
+    "merge_thought_branches",
+    "plan_tool_sequence",
+    "prune_thoughts",
+    "read_reasoning_resource",
+    "reasoning_intent_router",
+    "record_assumption",
+    "refine_thoughts",
+    "replay_reasoning_session",
+    "run_reasoning_checkpoint",
+    "run_reasonkit_pipeline",
+    "run_skeleton_elaboration",
+    "run_thinking_mode",
+    "score_thoughts",
+    "set_assumption_status",
+    "set_reasoning_aliases",
+    "set_scoring_rubric",
+    "set_verification_policy",
+    "start_deliberation",
+    "start_skeleton_of_thought",
+    "verify_thoughts",
+];
+
+const FULL_TOOL_NAMES: &[&str] = &[
+    "add_thought_node",
+    "apply_algorithm_template",
+    "apply_reasoning_pattern",
+    "clear_thinking_history",
+    "consensus_answer",
+    "converge_reasoning",
+    "distill_thought_cluster",
+    "evaluate_reasoning_quality",
+    "expand_thoughts",
+    "export_memory_snapshot",
+    "export_reasoning_audit",
+    "get_reasoning_coaching",
+    "get_thinking_history",
+    "link_thoughts",
+    "list_reasoning_resources",
+    "mcts_select_path",
+    "merge_thought_branches",
+    "plan_tool_sequence",
+    "prune_thoughts",
+    "query_failure_memory",
+    "read_reasoning_resource",
+    "reasoning_autopilot",
+    "reasoning_intent_router",
+    "record_assumption",
+    "record_reasoning_action",
+    "record_reasoning_observation",
+    "refine_thoughts",
+    "replay_reasoning_session",
+    "run_reasoning_checkpoint",
+    "run_reasonkit_pipeline",
+    "run_skeleton_elaboration",
+    "run_thinking_mode",
+    "score_thoughts",
+    "sequentialthinking_tools",
+    "set_assumption_status",
+    "set_reasoning_aliases",
+    "set_scoring_rubric",
+    "set_verification_policy",
+    "start_deliberation",
+    "start_skeleton_of_thought",
+    "think_query",
+    "verify_thoughts",
+    "web_research_enqueue",
+    "web_research_fetch",
+    "web_research_task_status",
+    "web_research_triangulate",
+    "web_research_verify",
+];
+
+const INVALID_TOOL_PACK_WARNING: &str =
+    "invalid REASONKIT_TOOL_PACK; expected core, standard, or full; using safe core fallback";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolPack {
+    Core,
+    Standard,
+    Full,
+}
+
+impl ToolPack {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+
+    fn members(self) -> &'static [&'static str] {
+        match self {
+            Self::Core => CORE_TOOL_NAMES,
+            Self::Standard => STANDARD_TOOL_NAMES,
+            Self::Full => FULL_TOOL_NAMES,
+        }
+    }
+
+    fn contains(self, tool_name: &str) -> bool {
+        self.members().binary_search(&tool_name).is_ok()
+    }
+
+    fn minimum_for(tool_name: &str) -> Option<Self> {
+        if Self::Core.contains(tool_name) {
+            Some(Self::Core)
+        } else if Self::Standard.contains(tool_name) {
+            Some(Self::Standard)
+        } else if Self::Full.contains(tool_name) {
+            Some(Self::Full)
+        } else {
+            None
+        }
+    }
+
+    fn resolve(raw: Option<&str>) -> (Self, Option<&'static str>) {
+        match raw.map(str::trim) {
+            None | Some("") | Some("core") => (Self::Core, None),
+            Some("standard") => (Self::Standard, None),
+            Some("full") => (Self::Full, None),
+            Some(_) => (Self::Core, Some(INVALID_TOOL_PACK_WARNING)),
+        }
+    }
+
+    fn from_env() -> Self {
+        let (pack, warning) = match std::env::var("REASONKIT_TOOL_PACK") {
+            Ok(value) => Self::resolve(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::resolve(None),
+            Err(std::env::VarError::NotUnicode(_)) => (Self::Core, Some(INVALID_TOOL_PACK_WARNING)),
+        };
+        if let Some(message) = warning {
+            tracing::warn!("{message}");
+        }
+        pack
+    }
+}
 
 macro_rules! lock_or_return {
     ($lock:expr, $store_name:literal) => {
@@ -299,6 +470,8 @@ struct ThinkServer {
     hot_memory: Arc<reasonkit_mem::storage::hot::HotMemory>,
     #[allow(dead_code)]
     backend_mode: BackendMode,
+    tool_router: ToolRouter<Self>,
+    tool_pack: ToolPack,
     #[allow(dead_code)]
     prompt_router: PromptRouter<Self>,
     obs: Observability,
@@ -511,6 +684,10 @@ impl ThinkServer {
     }
 
     fn new(max_history_size: usize) -> Self {
+        Self::new_with_tool_pack(max_history_size, ToolPack::from_env())
+    }
+
+    fn new_with_tool_pack(max_history_size: usize, tool_pack: ToolPack) -> Self {
         let path = Self::state_path().ok();
         let mut thoughts_init = ThinkingStore::new(max_history_size);
         let mut deliberations_init = DeliberationStore::new(max_history_size);
@@ -542,6 +719,24 @@ impl ThinkServer {
             reasonkit_mem::storage::hot::HotMemoryConfig::default(),
         ));
 
+        let mut tool_router = Self::tool_router();
+        for tool in tool_router.list_all() {
+            if !tool_pack.contains(tool.name.as_ref()) {
+                let disabled = tool_router.disable_route(tool.name);
+                debug_assert!(disabled, "generated tool route must exist");
+            }
+        }
+        assert_eq!(
+            tool_router.list_all().len(),
+            tool_pack.members().len(),
+            "tool-pack contract drift: configured names must match generated routes"
+        );
+        tracing::info!(
+            tool_pack = tool_pack.as_str(),
+            tool_count = tool_pack.members().len(),
+            "ReasonKit-think tool pack selected"
+        );
+
         Self {
             thoughts: Arc::new(Mutex::new(thoughts_init)),
             deliberations: Arc::new(Mutex::new(deliberations_init)),
@@ -549,9 +744,35 @@ impl ThinkServer {
             session_pattern_notes: Arc::new(Mutex::new(session_pattern_notes_init)),
             hot_memory,
             backend_mode,
+            tool_router,
+            tool_pack,
             prompt_router: Self::prompt_router(),
             obs: Observability::new(),
         }
+    }
+
+    fn with_tool_pack_guidance(&self, text: String, tools: &[&str]) -> String {
+        let unavailable = tools
+            .iter()
+            .filter(|tool| !self.tool_pack.contains(tool))
+            .filter_map(|tool| {
+                ToolPack::minimum_for(tool)
+                    .map(|pack| format!("{tool} requires the {} tool pack", pack.as_str()))
+            })
+            .collect::<Vec<_>>();
+        let guidance = if unavailable.is_empty() {
+            format!(
+                "Active tool pack: {}. All tools named by this prompt are available.",
+                self.tool_pack.as_str()
+            )
+        } else {
+            format!(
+                "Active tool pack: {}. {}. Use run_thinking_mode for the core workflow or restart with the required REASONKIT_TOOL_PACK value.",
+                self.tool_pack.as_str(),
+                unavailable.join("; ")
+            )
+        };
+        format!("{text}\n\nTool-pack guidance: {guidance}")
     }
 
     fn run_thinking_mode_inner(
@@ -2276,6 +2497,9 @@ exactly what weights are active after normalization."
         if input.uri == "reasoning://config/providers" {
             return json_tool_success(&provider_capabilities());
         }
+        if input.uri == "reasoning://config/tool-packs" {
+            return json_tool_success(&tool_pack_resource(self.tool_pack));
+        }
         if input.uri == "reasoning://config/web-research" {
             return json_tool_success(&json!({
                 "base_url": Self::web_research_base_url(),
@@ -2303,7 +2527,7 @@ exactly what weights are active after normalization."
             return json_tool_success(&memory_sinks_resource());
         }
         let store = lock_or_return!(self.deliberations, "deliberation");
-        match read_reasoning_resource_payload(&store, &input.uri) {
+        match read_reasoning_resource_payload(&store, &input.uri, self.tool_pack) {
             Ok(payload) => json_tool_success(&payload),
             Err(err) => json_tool_error(&ErrorEnvelope::from_store_error(err)),
         }
@@ -2398,7 +2622,8 @@ impl ThinkServer {
         if let Some(problem) = input.problem {
             lines.push(format!("Problem: {problem}"));
         }
-        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, lines.join("\n"))])
+        let text = self.with_tool_pack_guidance(lines.join("\n"), &["sequentialthinking_tools"]);
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
     #[prompt(
@@ -2414,6 +2639,15 @@ impl ThinkServer {
             .unwrap_or_else(|| "No problem provided.".to_string());
         let text = format!(
             "Plan with explicit branches.\n1) Create 3-5 candidate branches.\n2) Score each on correctness, risk, and evidence.\n3) Prune weak branches but preserve diversity.\n4) Verify critical claims before final answer.\nProblem: {problem}"
+        );
+        let text = self.with_tool_pack_guidance(
+            text,
+            &[
+                "expand_thoughts",
+                "score_thoughts",
+                "prune_thoughts",
+                "verify_thoughts",
+            ],
         );
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
@@ -2438,6 +2672,19 @@ impl ThinkServer {
 5) Score, verify critical claims, run a checkpoint, then converge with GoT merge/distill before consensus.\n\
 Problem: {problem}"
         );
+        let text = self.with_tool_pack_guidance(
+            text,
+            &[
+                "start_skeleton_of_thought",
+                "run_skeleton_elaboration",
+                "add_thought_node",
+                "score_thoughts",
+                "verify_thoughts",
+                "run_reasoning_checkpoint",
+                "converge_reasoning",
+                "consensus_answer",
+            ],
+        );
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2453,6 +2700,7 @@ Problem: {problem}"
             "Apply these lenses independently then synthesize: Optimist, Pessimist, Systems Thinker, Empiricist, Contrarian, Security Adversary, Simplifier.\nTopic: {}",
             input.problem.unwrap_or_else(|| "General topic".to_string())
         );
+        let text = self.with_tool_pack_guidance(text, &["add_thought_node"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2468,6 +2716,7 @@ Problem: {problem}"
             "Use Chain-of-Verification: draft -> verification questions -> independent answers -> revised final.\nTarget: {}",
             input.problem.unwrap_or_else(|| "Current draft".to_string())
         );
+        let text = self.with_tool_pack_guidance(text, &["verify_thoughts"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2485,6 +2734,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current answer".to_string())
         );
+        let text = self.with_tool_pack_guidance(text, &["verify_thoughts"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2502,6 +2752,8 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
+        let text =
+            self.with_tool_pack_guidance(text, &["run_reasoning_checkpoint", "consensus_answer"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2519,6 +2771,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
+        let text = self.with_tool_pack_guidance(text, &["expand_thoughts", "add_thought_node"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2535,6 +2788,10 @@ Problem: {problem}"
             input
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
+        );
+        let text = self.with_tool_pack_guidance(
+            text,
+            &["link_thoughts", "record_assumption", "add_thought_node"],
         );
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
@@ -2553,6 +2810,7 @@ Problem: {problem}"
                 .problem
                 .unwrap_or_else(|| "Current deliberation".to_string())
         );
+        let text = self.with_tool_pack_guidance(text, &["score_thoughts", "record_assumption"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 
@@ -2577,11 +2835,12 @@ Problem: {problem}"
 6) Final answer must name the winning feature, runner-up, rejected alternatives, exact evidence used, uncertainty, and route decision.\n\
 Do not fabricate feature names, TODO status, effort, dependencies, or implementation claims."
         );
+        let text = self.with_tool_pack_guidance(text, &["run_thinking_mode"]);
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 #[prompt_handler]
 impl ServerHandler for ThinkServer {
     fn get_info(&self) -> ServerInfo {
@@ -2598,9 +2857,11 @@ impl ServerHandler for ThinkServer {
                 .build(),
         )
         .with_server_info(server_info)
-        .with_instructions(
-            "Use ReasonKit Think for auditable CoT, ToT, GoT, verification, governance, and reasoning-resource workflows over stdio.",
-        )
+        .with_instructions(format!(
+            "Use ReasonKit Think for auditable reasoning and fail-closed governance over stdio; active tool pack: {} ({} tools). Read reasoning://config/tool-packs for the exact surface. Restart with REASONKIT_TOOL_PACK=full for the 47-tool compatibility surface.",
+            self.tool_pack.as_str(),
+            self.tool_pack.members().len()
+        ))
     }
 
     fn list_resources(
@@ -2637,6 +2898,8 @@ impl ServerHandler for ThinkServer {
             Ok(self.obs.snapshot())
         } else if uri == "reasoning://config/providers" {
             Ok(provider_capabilities())
+        } else if uri == "reasoning://config/tool-packs" {
+            Ok(tool_pack_resource(self.tool_pack))
         } else if uri == "reasoning://config/web-research" {
             Ok(json!({
                 "base_url": Self::web_research_base_url(),
@@ -2665,7 +2928,7 @@ impl ServerHandler for ThinkServer {
             self.deliberations
                 .lock()
                 .map_err(|_| "deliberation store lock unavailable".to_string())
-                .and_then(|store| read_reasoning_resource_payload(&store, &uri))
+                .and_then(|store| read_reasoning_resource_payload(&store, &uri, self.tool_pack))
         };
         let result = payload.and_then(|payload| {
             serde_json::to_string_pretty(&payload)
@@ -7910,17 +8173,38 @@ fn select_thinking_mode(inferred_modes: &[String], aliases: &ReasoningAliases) -
     }
 }
 
-fn thinking_modes_resource(aliases: &ReasoningAliases) -> Value {
+fn thinking_modes_resource(aliases: &ReasoningAliases, tool_pack: ToolPack) -> Value {
     let modes = all_thinking_modes()
         .into_iter()
-        .map(|mode| thinking_mode_contract(mode, aliases))
+        .map(|mode| {
+            let mut contract = thinking_mode_contract(mode, aliases);
+            contract
+                .primary_tools
+                .retain(|tool| tool_pack.contains(tool));
+            contract.compatible_internal_values.retain(|value| {
+                ToolPack::minimum_for(value).is_none() || tool_pack.contains(value)
+            });
+            contract
+        })
         .collect::<Vec<_>>();
+    let compatible_tools = |tools: &[&str]| -> Vec<String> {
+        tools
+            .iter()
+            .copied()
+            .filter(|tool| ToolPack::minimum_for(tool).is_none() || tool_pack.contains(tool))
+            .map(str::to_string)
+            .collect()
+    };
     json!({
         "uri": "reasoning://thinking-modes",
         "version": 1,
         "default_mode": ThinkingMode::Auto,
         "default_tool": "run_thinking_mode",
-        "compatibility_default_tool": "reasoning_autopilot",
+        "active_tool_pack": tool_pack.as_str(),
+        "tool_pack_resource": "reasoning://config/tool-packs",
+        "compatibility_default_tool": tool_pack
+            .contains("reasoning_autopilot")
+            .then_some("reasoning_autopilot"),
         "mode_order": all_thinking_modes()
             .into_iter()
             .map(thinking_mode_id)
@@ -7930,9 +8214,9 @@ fn thinking_modes_resource(aliases: &ReasoningAliases) -> Value {
             "quick": ["cot"],
             "explore": ["tot"],
             "map": ["got"],
-            "sketch": ["got", "start_skeleton_of_thought", "run_skeleton_elaboration"],
-            "test": ["reasonkit", "verify_thoughts", "run_reasonkit_pipeline"],
-            "auto": ["reasoning_autopilot", "reasoning_intent_router"]
+            "sketch": compatible_tools(&["got", "start_skeleton_of_thought", "run_skeleton_elaboration"]),
+            "test": compatible_tools(&["reasonkit", "verify_thoughts", "run_reasonkit_pipeline"]),
+            "auto": compatible_tools(&["reasoning_autopilot", "reasoning_intent_router"])
         },
         "resource_contract": {
             "resources_are_uri_addressed": true,
@@ -9082,13 +9366,37 @@ fn parse_int_env(name: &str, fallback: usize) -> usize {
 }
 
 fn json_tool_success<T: Serialize>(data: &T) -> CallToolResult {
-    let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
-    CallToolResult::success(vec![ContentBlock::text(text)])
+    json_tool_result(data, false)
 }
 
 fn json_tool_error<T: Serialize>(data: &T) -> CallToolResult {
-    let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
-    CallToolResult::error(vec![ContentBlock::text(text)])
+    json_tool_result(data, true)
+}
+
+fn json_tool_result<T: Serialize>(data: &T, is_error: bool) -> CallToolResult {
+    match serde_json::to_value(data) {
+        Ok(value) => json_value_tool_result(value, is_error),
+        Err(_) => json_value_tool_result(
+            json!({
+                "code": "serialization_error",
+                "message": "failed to serialize tool result",
+                "retryable": false,
+            }),
+            true,
+        ),
+    }
+}
+
+fn json_value_tool_result(value: Value, is_error: bool) -> CallToolResult {
+    let text = serde_json::to_string_pretty(&value)
+        .expect("serde_json::Value must always serialize to JSON text");
+    let mut result = if is_error {
+        CallToolResult::structured_error(value)
+    } else {
+        CallToolResult::structured(value)
+    };
+    result.content = vec![ContentBlock::text(text)];
+    result
 }
 
 fn canonical_token(raw: &str) -> String {
@@ -11345,6 +11653,37 @@ fn provider_capabilities() -> Value {
             "mode": AnalysisMode::Unavailable,
             "reason": "model-backed and retrieval-backed execution paths fail closed unless real provider bindings are active"
         }]
+    })
+}
+
+fn tool_pack_resource(active: ToolPack) -> Value {
+    json!({
+        "uri": "reasoning://config/tool-packs",
+        "version": 1,
+        "default": ToolPack::Core.as_str(),
+        "active": active.as_str(),
+        "active_tool_count": active.members().len(),
+        "restart_required": true,
+        "environment_variable": "REASONKIT_TOOL_PACK",
+        "invalid_value_behavior": "warn on stderr and use the safe core fallback",
+        "compatibility_rollback": "REASONKIT_TOOL_PACK=full",
+        "packs": {
+            "core": {
+                "tool_count": ToolPack::Core.members().len(),
+                "purpose": "agent-native governance golden path",
+                "tools": ToolPack::Core.members(),
+            },
+            "standard": {
+                "tool_count": ToolPack::Standard.members().len(),
+                "purpose": "core plus everyday Explore, Map, Sketch, replay, and tuning operators",
+                "tools": ToolPack::Standard.members(),
+            },
+            "full": {
+                "tool_count": ToolPack::Full.members().len(),
+                "purpose": "compatibility surface including legacy, specialist, web-sidecar, and experimental memory tools",
+                "tools": ToolPack::Full.members(),
+            }
+        }
     })
 }
 
@@ -14456,6 +14795,7 @@ fn reasoning_resource_uris() -> Vec<&'static str> {
         "reasoning://session/{id}/route-decision",
         "reasoning://config/aliases",
         "reasoning://config/providers",
+        "reasoning://config/tool-packs",
         "reasoning://config/web-research",
         "reasoning://config/transports",
         "reasoning://workflows/feature-triage",
@@ -14485,6 +14825,12 @@ fn native_reasoning_resources() -> Vec<Resource> {
             "provider-capabilities",
             "Provider Capabilities",
             "Configured analysis provider boundaries and limitations.",
+        ),
+        (
+            "reasoning://config/tool-packs",
+            "tool-packs",
+            "Tool Packs",
+            "Active progressive tool surface and exact core, standard, and full memberships.",
         ),
         (
             "reasoning://config/web-research",
@@ -14600,9 +14946,17 @@ fn native_reasoning_resource_templates() -> Vec<ResourceTemplate> {
     .collect()
 }
 
-fn read_reasoning_resource_payload(store: &DeliberationStore, uri: &str) -> Result<Value, String> {
+fn read_reasoning_resource_payload(
+    store: &DeliberationStore,
+    uri: &str,
+    tool_pack: ToolPack,
+) -> Result<Value, String> {
     if uri == "reasoning://thinking-modes" {
-        return Ok(thinking_modes_resource(&store.aliases));
+        return Ok(thinking_modes_resource(&store.aliases, tool_pack));
+    }
+
+    if uri == "reasoning://config/tool-packs" {
+        return Ok(tool_pack_resource(tool_pack));
     }
 
     if uri == "reasoning://config/aliases" {
@@ -15046,6 +15400,7 @@ mod input_compatibility_tests {
         let mode_catalog = read_reasoning_resource_payload(
             &DeliberationStore::new(64),
             "reasoning://thinking-modes",
+            ToolPack::Full,
         )
         .expect("thinking modes resource");
         assert_eq!(mode_catalog["default_mode"], json!("auto"));
@@ -15054,6 +15409,7 @@ mod input_compatibility_tests {
         let feature_workflow = read_reasoning_resource_payload(
             &DeliberationStore::new(64),
             "reasoning://workflows/feature-triage",
+            ToolPack::Full,
         )
         .expect("feature triage resource");
         assert_eq!(
@@ -16090,6 +16446,7 @@ mod architecture_contract_tests {
                 "reasoning://session/{}/skeleton-phases",
                 started.deliberation_id
             ),
+            ToolPack::Full,
         )
         .expect("phases resource");
         assert_eq!(phases["phase_count"], json!(1));
@@ -16099,6 +16456,7 @@ mod architecture_contract_tests {
                 "reasoning://session/{}/skeleton-phase/{}",
                 started.deliberation_id, phase_id
             ),
+            ToolPack::Full,
         )
         .expect("phase resource");
         assert_eq!(phase["phase"]["state"], json!("MERGED"));
@@ -17905,6 +18263,250 @@ mod add_thought_node_tests {
         assert_eq!(
             matrix[0][2], 0.0,
             "No-overlap nodes should have similarity 0.0"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_pack_contract_tests {
+    use super::*;
+
+    const CORE: &[&str] = &[
+        "add_thought_node",
+        "consensus_answer",
+        "export_reasoning_audit",
+        "get_reasoning_coaching",
+        "reasoning_intent_router",
+        "record_assumption",
+        "run_reasoning_checkpoint",
+        "run_reasonkit_pipeline",
+        "run_thinking_mode",
+        "set_assumption_status",
+        "set_verification_policy",
+        "start_deliberation",
+        "verify_thoughts",
+    ];
+
+    const STANDARD: &[&str] = &[
+        "add_thought_node",
+        "apply_reasoning_pattern",
+        "consensus_answer",
+        "converge_reasoning",
+        "distill_thought_cluster",
+        "evaluate_reasoning_quality",
+        "expand_thoughts",
+        "export_memory_snapshot",
+        "export_reasoning_audit",
+        "get_reasoning_coaching",
+        "get_thinking_history",
+        "link_thoughts",
+        "list_reasoning_resources",
+        "merge_thought_branches",
+        "plan_tool_sequence",
+        "prune_thoughts",
+        "read_reasoning_resource",
+        "reasoning_intent_router",
+        "record_assumption",
+        "refine_thoughts",
+        "replay_reasoning_session",
+        "run_reasoning_checkpoint",
+        "run_reasonkit_pipeline",
+        "run_skeleton_elaboration",
+        "run_thinking_mode",
+        "score_thoughts",
+        "set_assumption_status",
+        "set_reasoning_aliases",
+        "set_scoring_rubric",
+        "set_verification_policy",
+        "start_deliberation",
+        "start_skeleton_of_thought",
+        "verify_thoughts",
+    ];
+
+    const FULL: &[&str] = &[
+        "add_thought_node",
+        "apply_algorithm_template",
+        "apply_reasoning_pattern",
+        "clear_thinking_history",
+        "consensus_answer",
+        "converge_reasoning",
+        "distill_thought_cluster",
+        "evaluate_reasoning_quality",
+        "expand_thoughts",
+        "export_memory_snapshot",
+        "export_reasoning_audit",
+        "get_reasoning_coaching",
+        "get_thinking_history",
+        "link_thoughts",
+        "list_reasoning_resources",
+        "mcts_select_path",
+        "merge_thought_branches",
+        "plan_tool_sequence",
+        "prune_thoughts",
+        "query_failure_memory",
+        "read_reasoning_resource",
+        "reasoning_autopilot",
+        "reasoning_intent_router",
+        "record_assumption",
+        "record_reasoning_action",
+        "record_reasoning_observation",
+        "refine_thoughts",
+        "replay_reasoning_session",
+        "run_reasoning_checkpoint",
+        "run_reasonkit_pipeline",
+        "run_skeleton_elaboration",
+        "run_thinking_mode",
+        "score_thoughts",
+        "sequentialthinking_tools",
+        "set_assumption_status",
+        "set_reasoning_aliases",
+        "set_scoring_rubric",
+        "set_verification_policy",
+        "start_deliberation",
+        "start_skeleton_of_thought",
+        "think_query",
+        "verify_thoughts",
+        "web_research_enqueue",
+        "web_research_fetch",
+        "web_research_task_status",
+        "web_research_triangulate",
+        "web_research_verify",
+    ];
+
+    fn router_names(server: &ThinkServer) -> Vec<String> {
+        server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn tool_pack_members_match_the_adoption_contract() {
+        assert_eq!(ToolPack::Core.members(), CORE);
+        assert_eq!(ToolPack::Standard.members(), STANDARD);
+        assert_eq!(ToolPack::Full.members(), FULL);
+        assert_eq!(ThinkServer::tool_router().list_all().len(), FULL.len());
+        assert!(CORE.iter().all(|tool| STANDARD.contains(tool)));
+        assert!(STANDARD.iter().all(|tool| FULL.contains(tool)));
+    }
+
+    #[test]
+    fn tool_pack_resolution_defaults_and_falls_back_to_core() {
+        assert_eq!(ToolPack::resolve(None), (ToolPack::Core, None));
+        assert_eq!(ToolPack::resolve(Some("")), (ToolPack::Core, None));
+        assert_eq!(ToolPack::resolve(Some("core")), (ToolPack::Core, None));
+        assert_eq!(
+            ToolPack::resolve(Some("standard")),
+            (ToolPack::Standard, None)
+        );
+        assert_eq!(ToolPack::resolve(Some("full")), (ToolPack::Full, None));
+        let (pack, warning) = ToolPack::resolve(Some("everything"));
+        assert_eq!(pack, ToolPack::Core);
+        assert_eq!(
+            warning,
+            Some(
+                "invalid REASONKIT_TOOL_PACK; expected core, standard, or full; using safe core fallback"
+            )
+        );
+    }
+
+    #[test]
+    fn stored_router_advertises_exact_tools_for_each_pack() {
+        let core = ThinkServer::new_with_tool_pack(20, ToolPack::Core);
+        let standard = ThinkServer::new_with_tool_pack(20, ToolPack::Standard);
+        let full = ThinkServer::new_with_tool_pack(20, ToolPack::Full);
+        assert_eq!(router_names(&core), CORE);
+        assert_eq!(router_names(&standard), STANDARD);
+        assert_eq!(router_names(&full), FULL);
+    }
+
+    #[test]
+    fn tool_pack_resource_reports_active_and_exact_memberships() {
+        let resource = tool_pack_resource(ToolPack::Standard);
+        assert_eq!(resource["default"], "core");
+        assert_eq!(resource["active"], "standard");
+        assert_eq!(resource["active_tool_count"], 33);
+        assert_eq!(resource["restart_required"], true);
+        assert_eq!(resource["packs"]["core"]["tools"], json!(CORE));
+        assert_eq!(resource["packs"]["standard"]["tools"], json!(STANDARD));
+        assert_eq!(resource["packs"]["full"]["tools"], json!(FULL));
+    }
+
+    #[test]
+    fn core_guidance_marks_hidden_tools_instead_of_silently_recommending_them() {
+        let server = ThinkServer::new_with_tool_pack(20, ToolPack::Core);
+        let info = server.get_info();
+        let instructions = info.instructions.expect("server instructions");
+        assert!(instructions.contains("active tool pack: core (13 tools)"));
+        assert!(instructions.contains("REASONKIT_TOOL_PACK=full"));
+
+        let prompt = server.sequential_thinking_guidance(Parameters(GuidancePromptInput {
+            problem: Some("small task".to_string()),
+        }));
+        let prompt_json = serde_json::to_value(prompt).expect("prompt json");
+        let prompt_text = prompt_json["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("prompt text");
+        assert!(prompt_text.contains("sequentialthinking_tools requires the full tool pack"));
+        assert!(prompt_text.contains("run_thinking_mode"));
+
+        let modes = thinking_modes_resource(&ReasoningAliases::default(), ToolPack::Core);
+        assert_eq!(modes["active_tool_pack"], "core");
+        for mode in modes["modes"].as_array().expect("mode array") {
+            for tool in mode["primary_tools"].as_array().expect("primary tools") {
+                assert!(CORE.contains(&tool.as_str().expect("tool name")));
+            }
+        }
+        assert_eq!(modes["compatibility_default_tool"], Value::Null);
+    }
+
+    #[test]
+    fn json_tool_results_are_dual_format_and_fail_closed() {
+        let payload = json!({"answer": 42, "status": "ok"});
+        let success = serde_json::to_value(json_tool_success(&payload)).expect("success wire json");
+        assert_eq!(success["structuredContent"], payload);
+        assert_eq!(success["isError"], false);
+        let success_text = success["content"][0]["text"]
+            .as_str()
+            .expect("success text");
+        assert_eq!(
+            serde_json::from_str::<Value>(success_text).unwrap(),
+            payload
+        );
+
+        let failure = serde_json::to_value(json_tool_error(&payload)).expect("error wire json");
+        assert_eq!(failure["structuredContent"], payload);
+        assert_eq!(failure["isError"], true);
+        let failure_text = failure["content"][0]["text"].as_str().expect("error text");
+        assert_eq!(
+            serde_json::from_str::<Value>(failure_text).unwrap(),
+            payload
+        );
+
+        struct BrokenSerialize;
+        impl Serialize for BrokenSerialize {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom(
+                    "intentional serialization failure",
+                ))
+            }
+        }
+
+        let broken =
+            serde_json::to_value(json_tool_success(&BrokenSerialize)).expect("fallback wire json");
+        assert_eq!(broken["isError"], true);
+        assert_eq!(broken["structuredContent"]["code"], "serialization_error");
+        let broken_text = broken["content"][0]["text"]
+            .as_str()
+            .expect("fallback text");
+        assert_eq!(
+            serde_json::from_str::<Value>(broken_text).unwrap(),
+            broken["structuredContent"]
         );
     }
 }

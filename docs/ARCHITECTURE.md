@@ -256,7 +256,11 @@ Mandatory checks before `consensus_answer` success:
 ## Operational Resources
 
 - `reasoning://thinking-modes` reports the public Thinking Mode catalog and
-  compatibility mapping for clients.
+  compatibility mapping filtered to the active tool pack.
+- `reasoning://config/tool-packs` reports the startup-fixed `core`, `standard`,
+  or `full` router surface, exact membership, and the full-pack compatibility
+  rollback. The default core router exposes 13 of 47 registered routes; rmcp's
+  stored `ToolRouter` rejects disabled routes as well as hiding them from list.
 - `reasoning://config/providers` reports active heuristic mode, provider
   boundaries, required environment variables, and unavailable modes without
   leaking configured endpoint URLs.
@@ -276,6 +280,9 @@ Mandatory checks before `consensus_answer` success:
   suitability/fanout counters.
 - `reasoning://schemas/{name}` reports Vertex/Gemini-compatible JSON schemas for
   tools and resources.
+
+Tool results use MCP dual-format JSON: the same value is returned as
+`structuredContent` and as a pretty JSON text block for legacy clients.
 
 ## Security Controls
 

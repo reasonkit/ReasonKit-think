@@ -50,6 +50,8 @@ def main() -> int:
 
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(root / "target")
+    # The comprehensive smoke exercises every compatibility route. The product
+    # default is the 13-tool core; full is the explicit 47-tool rollback pack.
     env["REASONKIT_TOOL_PACK"] = "full"
 
     # Drain neither stderr here; a full `cargo run` build can fill PIPE and deadlock the child.
@@ -116,6 +118,17 @@ def main() -> int:
             },
         )
         native_feature_triage = recv(proc)
+
+        send(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 304,
+                "method": "resources/read",
+                "params": {"uri": "reasoning://config/tool-packs"},
+            },
+        )
+        native_tool_packs = recv(proc)
 
         # v1 checks
         v1_ok = call_tool(
@@ -846,6 +859,7 @@ def main() -> int:
         sot_router_payload = parse_text_result(sot_router)
         native_thinking_modes_payload = parse_resource_text(native_thinking_modes)
         native_feature_triage_payload = parse_resource_text(native_feature_triage)
+        native_tool_packs_payload = parse_resource_text(native_tool_packs)
         run_mode_payload = parse_text_result(run_mode)
         feature_router_payload = parse_text_result(feature_router)
         autopilot_map_payload = parse_text_result(autopilot_map)
@@ -855,12 +869,18 @@ def main() -> int:
             and tools == expected_tools
             and expected_prompts.issubset(set(prompts))
             and "reasoning://thinking-modes" in native_resources
+            and "reasoning://config/tool-packs" in native_resources
             and "reasoning://workflows/feature-triage" in native_resources
             and native_thinking_modes_payload.get("default_tool") == "run_thinking_mode"
             and native_thinking_modes_payload.get("default_mode") == "auto"
+            and native_thinking_modes_payload.get("active_tool_pack") == "full"
+            and native_tool_packs_payload.get("active") == "full"
+            and native_tool_packs_payload.get("default") == "core"
+            and native_tool_packs_payload.get("active_tool_count") == 47
             and "recommended_sequence" in native_feature_triage_payload
             and "does not read local files" in native_feature_triage_payload.get("critical_boundary", "")
             and not v1_ok.get("result", {}).get("isError", False)
+            and v1_ok.get("result", {}).get("structuredContent") == parse_text_result(v1_ok)
             and not v1_clear.get("result", {}).get("isError", False)
             and invalid.get("result", {}).get("isError", False)
             and invalid_payload.get("history_length") == 0
@@ -937,6 +957,7 @@ def main() -> int:
             "prompts": prompts,
             "native_resources": native_resources,
             "native_thinking_modes_default_tool": native_thinking_modes_payload.get("default_tool"),
+            "native_tool_pack": native_tool_packs_payload.get("active"),
             "native_feature_triage_steps": len(native_feature_triage_payload.get("recommended_sequence", [])),
             "providers_active_mode": provider_payload.get("active_mode"),
             "telemetry_graph_depth_max": telemetry_payload.get("graph_depth_max"),
