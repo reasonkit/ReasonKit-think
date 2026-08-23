@@ -10,8 +10,7 @@ class CiContractTests(unittest.TestCase):
         self.assertIn("audit:", source)
         self.assertIn("python3 -m unittest discover", source)
         self.assertIn("evals/run_contract_evals.py", source)
-        self.assertIn("    cargo audit\n", source)
-        self.assertNotIn("cargo audit --deny", source)
+        self.assertIn("cargo audit --deny warnings", source)
 
     def test_justfile_exposes_config_only_dist_validation(self) -> None:
         source = Path("justfile").read_text(encoding="utf-8")
@@ -26,17 +25,16 @@ class CiContractTests(unittest.TestCase):
         self.assertIn("cargo test", source)
         self.assertIn("Contract unit tests", source)
         self.assertIn("MCP contract evaluations", source)
-        self.assertIn("run: cargo audit\n", source)
-        self.assertNotIn("cargo audit --deny", source)
+        self.assertIn("run: cargo audit --deny warnings", source)
 
-    def test_audit_warning_debt_is_tracked(self) -> None:
+    def test_audit_warning_cleanup_is_tracked(self) -> None:
         path = Path("docs/dependency-audit.md")
         if not path.is_file():
-            self.fail("docs/dependency-audit.md must track allowed warning debt")
+            self.fail("docs/dependency-audit.md must track the warning-clean boundary")
         source = path.read_text(encoding="utf-8")
         self.assertIn("reasonkit-mem", source)
-        self.assertIn("8 transitive warnings", source)
-        self.assertIn("cargo audit", source)
+        self.assertIn("experimental_memory_unavailable", source)
+        self.assertIn("cargo audit --deny warnings", source)
 
 
 if __name__ == "__main__":
