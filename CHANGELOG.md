@@ -5,13 +5,15 @@ All notable changes to ReasonKit Think are documented here.
 ## Unreleased — 0.2.0 release candidate
 
 - Added explicit `--version`, `--help`, and secret-free `doctor --json`
-  diagnostics without changing the no-argument MCP stdio contract.
+  diagnostics, including fail-closed backend validation, without changing the
+  no-argument MCP stdio contract.
 - Upgraded the official Rust MCP SDK from `rmcp` 1.6.0 to 3.1.4 while keeping
   the server stdio-only and extending negotiation checks through MCP 2026-07-28.
 - Added startup-fixed `core` (13, default), `standard` (33), and `full` (47)
   tool packs with a full-pack compatibility rollback and pack-aware guidance.
 - Added `reasoning://config/tool-packs` and dual text plus
-  `structuredContent` JSON tool responses.
+  `structuredContent` JSON for successful results and handler-generated
+  application errors.
 - Removed the unbound `reasonkit-mem` cache dependency. The full-pack
   `think_query` compatibility route now fails closed with
   `experimental_memory_unavailable` instead of simulating empty retrieval.

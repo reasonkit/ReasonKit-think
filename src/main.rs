@@ -219,30 +219,49 @@ macro_rules! lock_or_return {
     };
 }
 
-/// Backend mode for reasoning and evaluation.
-/// - Agent (default): AI agent does all reasoning locally using built-in capabilities
-/// - External (future): AI agent can delegate to external LLM APIs for scoring/peer-review
+const INVALID_BACKEND_MODE_WARNING: &str =
+    "invalid BACKEND_MODE; expected agent or external; using safe agent fallback";
+const EXTERNAL_BACKEND_UNAVAILABLE_WARNING: &str = "BACKEND_MODE=external is unavailable because no external provider is bound; using safe agent fallback";
+
+/// Effective backend mode for reasoning and evaluation.
+/// The host agent is the only bound backend; reserved external configuration falls back here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 enum BackendMode {
     #[serde(rename = "agent")]
     #[default]
     Agent,
-    #[serde(rename = "external")]
-    External,
 }
 
 impl BackendMode {
-    fn from_env() -> Self {
-        match std::env::var("BACKEND_MODE").as_deref() {
-            Ok("external") => BackendMode::External,
-            _ => BackendMode::Agent,
+    fn resolve(raw: Option<&str>) -> (Self, Option<&'static str>) {
+        match raw.map(str::trim) {
+            None | Some("agent") => (Self::Agent, None),
+            Some("external") => (Self::Agent, Some(EXTERNAL_BACKEND_UNAVAILABLE_WARNING)),
+            Some(_) => (Self::Agent, Some(INVALID_BACKEND_MODE_WARNING)),
         }
+    }
+
+    fn resolve_env() -> (Self, Option<&'static str>) {
+        match std::env::var("BACKEND_MODE") {
+            Ok(value) => Self::resolve(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::resolve(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                (Self::Agent, Some(INVALID_BACKEND_MODE_WARNING))
+            }
+        }
+    }
+
+    fn from_env() -> Self {
+        let (mode, warning) = Self::resolve_env();
+        if let Some(message) = warning {
+            tracing::warn!("{message}");
+        }
+        mode
     }
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Agent => "agent",
-            Self::External => "external",
         }
     }
 }
@@ -265,7 +284,7 @@ Usage:
 
 Environment:
   REASONKIT_TOOL_PACK=core|standard|full  Advertised tool surface (default: core)
-  BACKEND_MODE=agent|external             Reasoning backend mode (default: agent)";
+  BACKEND_MODE=agent|external             Reasoning backend; external currently warns and falls back to agent";
 
 fn parse_cli_action(args: &[String]) -> Result<CliAction, String> {
     match args {
@@ -281,9 +300,16 @@ fn parse_cli_action(args: &[String]) -> Result<CliAction, String> {
     }
 }
 
-fn doctor_report(raw_tool_pack: Option<&str>) -> Value {
-    let (tool_pack, warning) = ToolPack::resolve(raw_tool_pack);
-    let warnings = warning.into_iter().collect::<Vec<_>>();
+fn doctor_report(
+    raw_tool_pack: Option<&str>,
+    backend_resolution: (BackendMode, Option<&'static str>),
+) -> Value {
+    let (tool_pack, tool_pack_warning) = ToolPack::resolve(raw_tool_pack);
+    let (backend_mode, backend_warning) = backend_resolution;
+    let warnings = [tool_pack_warning, backend_warning]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
 
     json!({
         "schema_version": 1,
@@ -293,7 +319,8 @@ fn doctor_report(raw_tool_pack: Option<&str>) -> Value {
         "active_tool_pack": tool_pack.as_str(),
         "tool_count": tool_pack.members().len(),
         "semantic_engine": "host_agent",
-        "backend_mode": BackendMode::from_env().as_str(),
+        "backend_mode": backend_mode.as_str(),
+        "external_provider_bound": false,
         "retrieval_provider_bound": false,
         "structured_content": true,
         "warnings": warnings,
@@ -19422,20 +19449,22 @@ mod cli_contract_tests {
 
     #[test]
     fn doctor_report_is_pack_aware_and_exposes_no_secret_values() {
-        let report = doctor_report(Some("standard"));
+        let report = doctor_report(Some("standard"), BackendMode::resolve(None));
         assert_eq!(report["status"], "ok");
         assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(report["transport"], "stdio");
         assert_eq!(report["active_tool_pack"], "standard");
         assert_eq!(report["tool_count"], 33);
         assert_eq!(report["semantic_engine"], "host_agent");
+        assert_eq!(report["backend_mode"], "agent");
+        assert_eq!(report["external_provider_bound"], false);
         assert_eq!(report["retrieval_provider_bound"], false);
         let rendered = serde_json::to_string(&report).expect("doctor JSON");
         for forbidden in ["TOKEN", "API_KEY", "BEARER", "password"] {
             assert!(!rendered.contains(forbidden));
         }
 
-        let fallback = doctor_report(Some("misspelled"));
+        let fallback = doctor_report(Some("misspelled"), BackendMode::resolve(None));
         assert_eq!(fallback["status"], "warning");
         assert_eq!(fallback["active_tool_pack"], "core");
         assert_eq!(fallback["tool_count"], 13);
@@ -19444,6 +19473,49 @@ mod cli_contract_tests {
                 .as_str()
                 .expect("warning")
                 .contains("invalid REASONKIT_TOOL_PACK")
+        );
+    }
+
+    #[test]
+    fn doctor_report_accepts_unset_and_agent_backend_modes() {
+        for raw_backend_mode in [None, Some("agent")] {
+            let report = doctor_report(None, BackendMode::resolve(raw_backend_mode));
+            assert_eq!(report["status"], "ok");
+            assert_eq!(report["backend_mode"], "agent");
+            assert_eq!(report["external_provider_bound"], false);
+            assert_eq!(report["warnings"], json!([]));
+        }
+    }
+
+    #[test]
+    fn doctor_report_warns_and_falls_back_for_invalid_backend_mode_without_echoing_it() {
+        let invalid = "external-with-secret-7f3a9c";
+        let report = doctor_report(None, BackendMode::resolve(Some(invalid)));
+
+        assert_eq!(report["status"], "warning");
+        assert_eq!(report["backend_mode"], "agent");
+        assert_eq!(report["external_provider_bound"], false);
+        assert!(
+            report["warnings"][0]
+                .as_str()
+                .expect("warning")
+                .contains("invalid BACKEND_MODE")
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains(invalid));
+    }
+
+    #[test]
+    fn doctor_report_warns_and_falls_back_when_external_provider_is_unbound() {
+        let report = doctor_report(None, BackendMode::resolve(Some("external")));
+
+        assert_eq!(report["status"], "warning");
+        assert_eq!(report["backend_mode"], "agent");
+        assert_eq!(report["external_provider_bound"], false);
+        assert!(
+            report["warnings"][0]
+                .as_str()
+                .expect("warning")
+                .contains("no external provider is bound")
         );
     }
 }
@@ -19464,7 +19536,10 @@ async fn main() -> anyhow::Result<()> {
             let configured_pack = std::env::var("REASONKIT_TOOL_PACK").ok();
             println!(
                 "{}",
-                serde_json::to_string_pretty(&doctor_report(configured_pack.as_deref()))?
+                serde_json::to_string_pretty(&doctor_report(
+                    configured_pack.as_deref(),
+                    BackendMode::resolve_env()
+                ))?
             );
             return Ok(());
         }

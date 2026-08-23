@@ -281,8 +281,15 @@ Mandatory checks before `consensus_answer` success:
 - `reasoning://schemas/{name}` reports Vertex/Gemini-compatible JSON schemas for
   tools and resources.
 
-Tool results use MCP dual-format JSON: the same value is returned as
-`structuredContent` and as a pretty JSON text block for legacy clients.
+`doctor --json` treats an unset or `agent` `BACKEND_MODE` as healthy. Invalid
+values and the reserved `external` mode produce a secret-free warning and use
+the safe `agent` fallback because no external provider is bound.
+
+Successful results and handler-generated application errors returned through
+ReasonKit's common result helpers use MCP dual-format JSON: the same value is
+returned as `structuredContent` and as a pretty JSON text block for legacy
+clients. Protocol errors emitted by rmcp before a handler runs, including
+argument-deserialization failures, remain framework-generated text errors.
 The full-pack `think_query` name remains discoverable for compatibility, but
 returns `experimental_memory_unavailable` until a production ingestion and
 retrieval provider is explicitly bound; it never simulates a search.
