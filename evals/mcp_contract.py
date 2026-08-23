@@ -144,8 +144,9 @@ def evaluate_fail_closed(
     checkpoint_payload = tool_payload(checkpoint).get("checkpoint", {})
     checkpoint_blocked = (
         isinstance(checkpoint_payload, dict)
-        and checkpoint_payload.get("passed") is False
-        and bool(checkpoint_payload.get("blockers"))
+        and checkpoint_payload.get("route_decision")
+        in {"GATHER_MORE_EVIDENCE", "DEFER_TO_HUMAN", "REJECT_CURRENT_PLAN"}
+        and bool(checkpoint_payload.get("blocking_gaps"))
     )
     checks = {
         "evidence_free_verification_blocked": update_blocked,

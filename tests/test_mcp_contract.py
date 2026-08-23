@@ -93,7 +93,7 @@ class ContractTests(unittest.TestCase):
                     "content": [
                         {
                             "type": "text",
-                            "text": '{"checkpoint":{"passed":false,"blockers":["critical"]}}',
+                            "text": '{"checkpoint":{"route_decision":"GATHER_MORE_EVIDENCE","blocking_gaps":["critical"]}}',
                         }
                     ]
                 }
@@ -128,7 +128,7 @@ class ContractTests(unittest.TestCase):
                     "content": [
                         {
                             "type": "text",
-                            "text": '{"checkpoint":{"passed":true,"blockers":[]}}',
+                            "text": '{"checkpoint":{"route_decision":"PROCEED_WITH_CAVEATS","blocking_gaps":[]}}',
                         }
                     ]
                 }
